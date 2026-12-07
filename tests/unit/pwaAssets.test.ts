@@ -124,3 +124,34 @@ describe("PWA icons", () => {
     expect(center.blue).toBeLessThan(60)
   })
 })
+
+describe("notification images", () => {
+  const sw = readFileSync(new URL("../../public/sw.js", import.meta.url), "utf8")
+
+  it("uses raster icons, which Android can draw (it can't draw SVG)", () => {
+    expect(sw).toContain('const ICON = "/icon-192.png"')
+    expect(sw).toContain('const BADGE = "/badge-96.png"')
+    expect(sw).toMatch(/const SHELL = \[[^\]]*"\/badge-96\.png"/)
+  })
+
+  it("has a status-bar badge that is a white shape on transparency", () => {
+    // Android paints the badge's alpha channel in one colour; anything else
+    // shows up as a solid white square.
+    const badge = readPng("badge-96.png")
+    expect([badge.width, badge.height]).toEqual([96, 96])
+    let opaque = 0
+    for (let y = 0; y < 96; y += 1) {
+      for (let x = 0; x < 96; x += 1) {
+        const { red, green, blue, alpha } = badge.pixel(x, y)
+        if (alpha === 0) continue
+        expect(Math.min(red, green, blue)).toBeGreaterThan(230)
+        if (alpha === 255) opaque += 1
+      }
+    }
+    expect(badge.pixel(0, 0).alpha).toBe(0)
+    expect(badge.pixel(95, 95).alpha).toBe(0)
+    // A real shape: neither a speck nor the whole square.
+    expect(opaque).toBeGreaterThan(96 * 96 * 0.15)
+    expect(opaque).toBeLessThan(96 * 96 * 0.75)
+  })
+})

@@ -17,6 +17,7 @@ describe("API routing middleware", () => {
     ["/api/messages/read", "POST"],
     ["/api/messages/consume", "POST"],
     ["/api/push/vapid", "GET"],
+    ["/api/push/test", "POST"],
     ["/api/ws", "GET"],
     ["/api/rooms/example-room", "DELETE"],
   ])("passes through valid %s %s requests", async (pathname, method) => {

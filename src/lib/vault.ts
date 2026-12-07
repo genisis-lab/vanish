@@ -53,6 +53,20 @@ let mem: RememberedRoom[] | null = null
 let vaultKey: CryptoKey | null = null
 let unlocked = false
 
+// Told when every saved room is wiped at once (duress passphrase, or turning
+// off "remember rooms"), so other device state tied to them can go too.
+const wipeListeners = new Set<() => void>()
+
+function notifyWiped(): void {
+  for (const listener of wipeListeners) {
+    try {
+      listener()
+    } catch {
+      /* a listener's failure must not stop the wipe */
+    }
+  }
+}
+
 function hasPassphrase(): boolean {
   try {
     return !!localStorage.getItem(LOCK_KEY)
@@ -186,6 +200,14 @@ export const vault = {
       } catch {
         /* ignore */
       }
+      notifyWiped()
+    }
+  },
+  /** Run `listener` whenever all saved rooms are wiped; returns an unsubscribe. */
+  onWipe(listener: () => void): () => void {
+    wipeListeners.add(listener)
+    return () => {
+      wipeListeners.delete(listener)
     }
   },
 
@@ -218,6 +240,7 @@ export const vault = {
             vaultKey = saltB64 ? await deriveVaultKey(passphrase, fromBase64Url(saltB64)) : null
             mem = []
             unlocked = true
+            notifyWiped()
             return true
           }
         }
@@ -329,6 +352,7 @@ export const vault = {
     rooms.push({
       pinned: existing?.pinned,
       muted: existing?.muted,
+      mentionsOnly: existing?.mentionsOnly,
       decoyEnabled: existing?.decoyEnabled,
       verifiedSafetyNumber: existing?.verifiedSafetyNumber,
       ...room,

@@ -15,10 +15,16 @@ vi.mock("../../src/lib/api", () => ({
 }))
 vi.mock("../../src/lib/realtime", () => ({ Realtime: class {
   constructor(_session: unknown, handlers: unknown) { mocks.handlers = handlers }
-  start() {} stop() {}
+  start() {} stop() {} setAttention() {} renewAttention() {}
+  get active() { return true }
 } }))
 vi.mock("../../src/lib/vault", () => ({ vault: { get: () => undefined } }))
-vi.mock("../../src/lib/notify", () => ({ ensureNotificationPrompt() {}, notificationsEnabled: () => false }))
+vi.mock("../../src/lib/notify", () => ({
+  appActive: () => true,
+  clearRoomNotifications: async () => {},
+  notificationsEnabled: () => false,
+  showMessageNotification: async () => {},
+}))
 vi.mock("../../shared/crypto", async (importOriginal) => ({ ...await importOriginal<typeof import("../../shared/crypto")>(), encryptString: async () => "encrypted-join", decryptString: async () => "Guest" }))
 let root: Root | undefined
 let host: HTMLDivElement | undefined
