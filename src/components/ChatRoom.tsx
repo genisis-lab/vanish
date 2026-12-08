@@ -53,6 +53,7 @@ import { dayKey, formatDay } from "../lib/format"
 import { useCountdown } from "../lib/useCountdown"
 import { formatTtlShort, isNeverExpireTtl, MAX_MESSAGES_PER_ROOM } from "@shared/constants"
 import { vault } from "../lib/vault"
+import { refreshKeyboardViewport, VIEWPORT_EVENT } from "../lib/keyboardViewport"
 import {
   enableNotifications,
   notificationPermission,
@@ -377,11 +378,12 @@ export function ChatRoom({
     document.title = unread > 0 ? `(${unread}) Vanish` : "Vanish"
   }, [unread])
 
-  // When the visible viewport shrinks (mobile keyboard opening), keep the
-  // latest messages in view if the user was already at the bottom.
+  // When the chat gets shorter (mobile keyboard opening), keep the latest
+  // messages in view if the user was already at the bottom. The keyboard code
+  // resizes the chat on focus, sometimes before the viewport reports anything,
+  // so listen to its own event as well as the viewport.
   useEffect(() => {
     const vv = window.visualViewport
-    if (!vv) return
     const onResize = () => {
       if (nearBottom.current) {
         requestAnimationFrame(() =>
@@ -389,8 +391,15 @@ export function ChatRoom({
         )
       }
     }
-    vv.addEventListener("resize", onResize)
-    return () => vv.removeEventListener("resize", onResize)
+    vv?.addEventListener("resize", onResize)
+    window.addEventListener(VIEWPORT_EVENT, onResize)
+    // Size the chat for the keyboard state it opens (or closes) in.
+    refreshKeyboardViewport()
+    return () => {
+      vv?.removeEventListener("resize", onResize)
+      window.removeEventListener(VIEWPORT_EVENT, onResize)
+      refreshKeyboardViewport()
+    }
   }, [])
 
   useEffect(() => {
