@@ -91,7 +91,8 @@ vi.mock("../../src/lib/messages", async (importOriginal) => {
 })
 vi.mock("../../src/lib/vault", () => ({ vault: { get: () => undefined } }))
 vi.mock("../../src/lib/notify", () => ({
-  ensureNotificationPrompt() {},
+  appActive: () => true,
+  clearRoomNotifications: async () => {},
   notificationsEnabled: () => false,
   showMessageNotification: async () => {},
 }))

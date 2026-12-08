@@ -30,8 +30,13 @@ import {
 import { mentionsName, plainText } from "./richText"
 import { encryptAndUpload, type MediaManifestItem, type UploadStatus } from "./media"
 import { vault } from "./vault"
-import { ensureNotificationPrompt, notificationsEnabled, showMessageNotification } from "./notify"
-import { subscribePush } from "./push"
+import {
+  appActive,
+  clearRoomNotifications,
+  notificationsEnabled,
+  showMessageNotification,
+} from "./notify"
+import { roomAuth, subscribePush, unsubscribePush } from "./push"
 
 export interface TypingUser {
   participantId: string
@@ -390,14 +395,15 @@ export function useRoom(session: RoomSession): RoomController {
   )
 
   // Surface a local OS/PWA notification for an incoming message from someone
-  // else while the tab is hidden. The message is decrypted on-device and only
-  // the already-visible sender name + a short preview are shown; nothing extra
-  // leaves the browser. Gated on the user's pref + granted OS permission, and
+  // else while this window isn't on screen and in use. The message is
+  // decrypted on-device and only the already-visible sender name + a short
+  // preview are shown; nothing extra leaves the browser. Read-once messages
+  // show no preview. Gated on the user's pref + granted OS permission, and
   // suppressed entirely for rooms the user muted on this device.
   const maybeNotify = useCallback(
     (m: StoredMessage) => {
-      if (m.participantId === session.participantId || m.kind === "system" || m.burn) return
-      if (typeof document !== "undefined" && document.visibilityState === "visible") return
+      if (m.participantId === session.participantId || m.kind === "system") return
+      if (appActive()) return
       if (!notificationsEnabled()) return
       const saved = vault.get(session.invite.roomId)
       if (saved?.muted) return
@@ -406,14 +412,16 @@ export function useRoom(session: RoomSession): RoomController {
           if (d.decoy) return
           if (saved?.mentionsOnly && !mentionsName(d.text, session.username)) return
           const name = nameOverrides.current.get(d.participantId) || d.username || "Someone"
-          const body =
-            d.kind === "media"
+          const body = m.burn
+            ? "Sent a read-once message"
+            : d.kind === "media"
               ? d.text?.trim() || "Sent an attachment"
               : d.text?.trim() || "New message"
           void showMessageNotification({
+            roomId: session.invite.roomId,
+            messageId: m.id,
             title: name,
             body: body.slice(0, 140),
-            tag: session.invite.roomId,
           })
         })
         .catch(() => {})
@@ -602,18 +610,32 @@ export function useRoom(session: RoomSession): RoomController {
     }
     void boot()
 
-    // Arm a gesture-backed permission prompt so message notifications can be
-    // enabled (browsers only prompt from a user gesture). No-op once decided.
-    ensureNotificationPrompt()
+    // If notifications are already enabled on this device, (re)register its Web
+    // Push subscription with this room so messages can wake the app even when
+    // it's fully closed. A room muted on this device gets no pushes at all.
+    // (Permission is only ever requested from a tap: see ChatRoom.)
+    if (notificationsEnabled()) {
+      if (vault.get(session.invite.roomId)?.muted) void unsubscribePush(roomAuth(session))
+      else void subscribePush(roomAuth(session))
+    }
 
-    // If notifications are already enabled on this device, (re)register a Web
-    // Push subscription so messages can wake the app even when it's fully closed.
-    if (notificationsEnabled()) void subscribePush(session)
+    // Tell the room whether it is on screen here: visible and in use. Only then
+    // does it hold back Web Push for this device, so switching apps or locking
+    // the phone makes the next message notify straight away. Coming back also
+    // clears this room's notifications.
+    const updateAttention = () => {
+      const active = appActive()
+      realtime.setAttention(active)
+      if (active) void clearRoomNotifications(session.invite.roomId)
+    }
+    const onAway = () => realtime.setAttention(false)
+    updateAttention()
 
     // Coming back to the tab or the network: catch up on anything missed, and
     // replace a socket that may have died while the app was in the background.
     let hiddenAt: number | null = null
     const onVisibility = () => {
+      updateAttention()
       if (document.visibilityState === "hidden") {
         hiddenAt = Date.now()
         return
@@ -625,16 +647,25 @@ export function useRoom(session: RoomSession): RoomController {
     const onOnline = () => realtime.resume(RESUME_RECONNECT_MS)
     document.addEventListener("visibilitychange", onVisibility)
     window.addEventListener("online", onOnline)
+    window.addEventListener("focus", updateAttention)
+    window.addEventListener("blur", updateAttention)
+    window.addEventListener("pageshow", updateAttention)
+    window.addEventListener("pagehide", onAway)
+    document.addEventListener("freeze", onAway)
 
     // Keep our presence fresh so the participant count (and join/leave notices)
     // stay accurate even when we are on the polling fallback. The server only
-    // refreshes presence on /session, not /list.
+    // refreshes presence on /session, not /list. Each beat also renews the
+    // room's lease on "on screen here", so it lapses if this page dies quietly.
     const heartbeat = setInterval(() => {
+      updateAttention()
+      realtime.renewAttention()
       void api
         .session({
           roomId: session.invite.roomId,
           accessProof: session.keys.accessProof,
           ...participantAuth(session),
+          active: realtime.active,
         })
         .then(() => announceJoin())
         .catch(() => {})
@@ -650,6 +681,11 @@ export function useRoom(session: RoomSession): RoomController {
       clearInterval(typingGc)
       document.removeEventListener("visibilitychange", onVisibility)
       window.removeEventListener("online", onOnline)
+      window.removeEventListener("focus", updateAttention)
+      window.removeEventListener("blur", updateAttention)
+      window.removeEventListener("pageshow", updateAttention)
+      window.removeEventListener("pagehide", onAway)
+      document.removeEventListener("freeze", onAway)
       realtime.stop()
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -681,6 +717,8 @@ export function useRoom(session: RoomSession): RoomController {
             envelope,
             kind: "text",
             ttlMs: 45000,
+            // Recipients drop decoys unseen, so they must not wake anyone.
+            quiet: true,
           },
         })
       } catch {
@@ -1128,9 +1166,11 @@ export function useRoom(session: RoomSession): RoomController {
     decodeCache.current.clear()
     noticesRef.current = []
     rt.current?.stop()
+    // A wiped room must not keep lighting up this device with notifications.
+    void unsubscribePush(roomAuth(session))
     vault.forget(session.invite.roomId)
     setMessages([])
-  }, [session.invite.roomId])
+  }, [session])
 
   const deleteRoom = useCallback(async () => {
     if (!session.ownerSecret) {

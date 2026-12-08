@@ -4,6 +4,7 @@ import {
   Ban,
   Bell,
   BellOff,
+  BellRing,
   BookmarkPlus,
   CheckSquare,
   ChevronDown,
@@ -52,8 +53,24 @@ import { dayKey, formatDay } from "../lib/format"
 import { useCountdown } from "../lib/useCountdown"
 import { formatTtlShort, isNeverExpireTtl, MAX_MESSAGES_PER_ROOM } from "@shared/constants"
 import { vault } from "../lib/vault"
-import { enableNotifications, notificationsEnabled, setNotificationsEnabled } from "../lib/notify"
-import { subscribePush, unsubscribePush } from "../lib/push"
+import {
+  enableNotifications,
+  notificationPermission,
+  notificationsEnabled,
+  notificationSupport,
+  notificationsTurnedOff,
+  setNotificationsEnabled,
+} from "../lib/notify"
+import {
+  dropPushSubscription,
+  roomAuth,
+  sendTestPush,
+  subscribePush,
+  syncSavedRooms,
+  unsubscribePush,
+  type PushResult,
+  type TestPushResult,
+} from "../lib/push"
 import { ConfirmSheet, IconButton, PromptSheet, Sheet, useToast } from "./ui"
 import { canEditMessage, copyableText, MessageItem } from "./MessageItem"
 import { Composer } from "./Composer"
@@ -73,6 +90,61 @@ const ALERT_LABEL: Record<AlertMode, string> = {
 
 type Panel =
   "settings" | "invite" | "invite-qr" | "safety" | "security" | "actions" | "members" | null
+
+// The "turn on notifications" banner, once dismissed, stays away on this device.
+const NOTIFY_BANNER_KEY = "vanish.notify-banner.dismissed.v1"
+
+function notifyBannerDismissed(): boolean {
+  try {
+    return localStorage.getItem(NOTIFY_BANNER_KEY) === "1"
+  } catch {
+    return false
+  }
+}
+
+/** What turning notifications on achieved, in words. */
+function enabledMessage(push: PushResult | "muted"): string {
+  switch (push) {
+    case "subscribed":
+      return "Notifications on. You\u2019ll be notified even when Vanish is closed."
+    case "muted":
+      return "Notifications on. This room is muted on this device, so it stays quiet."
+    case "server-off":
+      return "Notifications on while Vanish is open. This server isn\u2019t set up to send them when it\u2019s closed."
+    case "unsupported":
+      return "Notifications on while Vanish is open. This browser can\u2019t get them when it\u2019s closed."
+    default:
+      return "Notifications on, but this device couldn\u2019t sign up for background alerts. Try again later."
+  }
+}
+
+const BLOCKED_MESSAGE =
+  "Notifications are blocked for Vanish. On iPhone, allow them in Settings \u2192 Notifications \u2192 Vanish; elsewhere, in the site settings."
+
+const INSTALL_MESSAGE =
+  "On iPhone and iPad, add Vanish to your Home Screen (Share \u2192 Add to Home Screen) and open it from there to get notifications."
+
+function testResultMessage(result: TestPushResult): string {
+  if (result.ok) {
+    return "Test sent. If nothing showed up, check this device\u2019s notification settings for Vanish."
+  }
+  switch (result.reason) {
+    case "server-off":
+      return "This server can\u2019t send notifications yet: its push keys aren\u2019t set up."
+    case "rejected":
+      return `The push service refused the test (${result.status}). The server\u2019s push keys may not match.`
+    case "busy":
+      return "That\u2019s a lot of tests. Wait a few seconds and try again."
+    case "permission":
+      return "Allow notifications first."
+    case "needs-install":
+      return INSTALL_MESSAGE
+    case "unsupported":
+      return "This browser can\u2019t get notifications while Vanish is closed."
+    default:
+      return "Couldn\u2019t send a test notification. Check your connection and try again."
+  }
+}
 
 // Questions asked in a sheet before acting, in place of window.confirm/prompt.
 type Dialog =
@@ -125,6 +197,9 @@ export function ChatRoom({
   const [unread, setUnread] = useState(0)
   const [savePrompt, setSavePrompt] = useState(() => !vault.get(session.invite.roomId))
   const [notifOn, setNotifOn] = useState(() => notificationsEnabled())
+  const [permission, setPermission] = useState(() => notificationPermission())
+  const [notifyBanner, setNotifyBanner] = useState(() => !notifyBannerDismissed())
+  const [testing, setTesting] = useState(false)
   const [alertMode, setAlertMode] = useState<AlertMode>(() => {
     const saved = vault.get(session.invite.roomId)
     return saved?.muted ? "none" : saved?.mentionsOnly ? "mentions" : "all"
@@ -142,6 +217,16 @@ export function ChatRoom({
   const [matchIdx, setMatchIdx] = useState(-1)
 
   const isOwner = room.isOwner
+  const support = notificationSupport()
+  // Offer notifications in the chat itself: the switch in Room settings is easy
+  // to miss, and Safari only asks for permission from a tap. Saving the room
+  // comes first, since only a saved room can be reopened from a notification.
+  const showNotifyBanner =
+    notifyBanner &&
+    !selecting &&
+    !savePrompt &&
+    !notificationsTurnedOff() &&
+    ((support === "supported" && permission === "default") || support === "needs-install")
   const topic = room.topic
 
   const scrollRef = useRef<HTMLDivElement>(null)
@@ -179,6 +264,27 @@ export function ChatRoom({
       window.removeEventListener("blur", onBlur)
       window.removeEventListener("focus", onFocus)
     }
+  }, [])
+
+  // A room that isn't saved can't be reopened once you leave it, so it must not
+  // keep sending this device notifications either.
+  useEffect(
+    () => () => {
+      if (!vault.get(session.invite.roomId)) void unsubscribePush(roomAuth(session))
+    },
+    [session],
+  )
+
+  // Notification permission can change in the system settings while Vanish is
+  // in the background; pick that up when it comes back.
+  useEffect(() => {
+    const refresh = () => {
+      if (document.visibilityState !== "visible") return
+      setPermission(notificationPermission())
+      setNotifOn(notificationsEnabled())
+    }
+    document.addEventListener("visibilitychange", refresh)
+    return () => document.removeEventListener("visibilitychange", refresh)
   }, [])
 
   // Unread title badge + notification sound for messages that arrive while the
@@ -433,6 +539,12 @@ export function ChatRoom({
       alertMode === "all" ? "mentions" : alertMode === "mentions" ? "none" : "all"
     setAlertMode(next)
     vault.setAlertMode(session.invite.roomId, next)
+    // Muted means no background notifications either: stop this room pushing
+    // to this device, and sign it up again when unmuted.
+    if (notificationsEnabled()) {
+      if (next === "none") void unsubscribePush(roomAuth(session))
+      else if (alertMode === "none") void subscribePush(roomAuth(session))
+    }
     toast(
       next === "mentions"
         ? "Alerts only when someone @mentions you (this device)"
@@ -590,28 +702,67 @@ export function ChatRoom({
     toast("Saved — you can rejoin this room after a refresh")
   }
 
-  async function toggleNotifications() {
-    if (notifOn) {
-      setNotificationsEnabled(false)
-      setNotifOn(false)
-      if (prefs.sound) prefs.toggleSound()
-      void unsubscribePush(session)
-      toast("Notifications off")
+  // Must run straight from a tap: enableNotifications() asks for permission
+  // before anything else is awaited, which Safari and Firefox require.
+  async function turnOnNotifications() {
+    const result = await enableNotifications()
+    setPermission(notificationPermission())
+    if (result === "needs-install") {
+      toast(INSTALL_MESSAGE)
       return
     }
-    const result = await enableNotifications()
     if (result === "unsupported") {
-      toast("This browser can’t show notifications")
+      toast("This browser can\u2019t show notifications")
       return
     }
     if (result === "blocked") {
-      toast("Notifications are blocked — allow them in your browser’s site settings")
+      toast(BLOCKED_MESSAGE)
       return
     }
     setNotifOn(true)
+    setNotifyBanner(false)
     if (!prefs.sound) prefs.toggleSound()
-    void subscribePush(session)
-    toast("Notifications on — you’ll be alerted even when Vanish is closed")
+    const push = alertMode === "none" ? "muted" : await subscribePush(roomAuth(session))
+    toast(enabledMessage(push))
+    // Sign this device up with the other saved rooms too, not only this one.
+    void syncSavedRooms(vault.list().filter((r) => r.roomId !== session.invite.roomId))
+  }
+
+  function turnOffNotifications() {
+    setNotificationsEnabled(false)
+    setNotifOn(false)
+    if (prefs.sound) prefs.toggleSound()
+    // Dropping the browser's subscription silences every room at once; each
+    // one forgets this device the next time a push to it comes back "gone".
+    void unsubscribePush(roomAuth(session)).then(() => dropPushSubscription())
+    toast("Notifications off on this device")
+  }
+
+  function toggleNotifications() {
+    if (notifOn) turnOffNotifications()
+    else void turnOnNotifications()
+  }
+
+  function dismissNotifyBanner() {
+    setNotifyBanner(false)
+    try {
+      localStorage.setItem(NOTIFY_BANNER_KEY, "1")
+    } catch {
+      /* ignore */
+    }
+  }
+
+  async function testNotification() {
+    if (testing) return
+    setTesting(true)
+    toast("Sending a test notification in 5 seconds. Lock your phone or switch apps to see it arrive.")
+    try {
+      const result = await sendTestPush(session, 5000)
+      // If they put the app away, the notification itself is the answer.
+      if (document.visibilityState === "visible") toast(testResultMessage(result))
+    } finally {
+      setTesting(false)
+    }
   }
 
   function editTopic() {
@@ -946,6 +1097,27 @@ export function ChatRoom({
         </div>
       )}
 
+      {showNotifyBanner && (
+        <div className="save-banner" role="status">
+          <BellRing size={16} />
+          <span>
+            {support === "needs-install"
+              ? "To get notifications on iPhone or iPad, add Vanish to your Home Screen and open it from there."
+              : "Get notified when new messages arrive, even when Vanish is closed."}
+          </span>
+          <div className="save-banner-actions">
+            {support === "supported" && (
+              <button className="btn btn-primary" onClick={() => void turnOnNotifications()}>
+                Turn on
+              </button>
+            )}
+            <button className="btn btn-ghost" onClick={dismissNotifyBanner}>
+              {support === "supported" ? "Not now" : "Got it"}
+            </button>
+          </div>
+        </div>
+      )}
+
       {savePrompt && !selecting && (
         <div className="save-banner">
           <BookmarkPlus size={16} />
@@ -1178,6 +1350,15 @@ export function ChatRoom({
               {notifOn ? <Bell size={18} /> : <BellOff size={18} />}{" "}
               {notifOn ? "Turn notifications off" : "Enable notifications"}
             </button>
+            {notifOn && (
+              <button className="btn" disabled={testing} onClick={() => void testNotification()}>
+                <BellRing size={18} /> {testing ? "Sending a test\u2026" : "Send a test notification"}
+              </button>
+            )}
+            {support === "needs-install" && <p className="hint">{INSTALL_MESSAGE}</p>}
+            {support === "supported" && !notifOn && permission === "denied" && (
+              <p className="hint">{BLOCKED_MESSAGE}</p>
+            )}
             <button className="btn" onClick={() => setPanel("invite-qr")}>
               <QrCode size={18} /> Show invite QR
             </button>

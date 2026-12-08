@@ -13,6 +13,7 @@ const EXACT_ROUTE_METHODS = new Map<string, string>([
   ["/api/messages/report", "POST"],
   ["/api/prune", "POST"],
   ["/api/push/subscribe", "POST"],
+  ["/api/push/test", "POST"],
   ["/api/push/unsubscribe", "POST"],
   ["/api/push/vapid", "GET"],
   ["/api/react", "POST"],
