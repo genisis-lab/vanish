@@ -82,17 +82,18 @@ describe("PWA icons", () => {
   const html = readFileSync(new URL("../../index.html", import.meta.url), "utf8")
 
   it("publishes dedicated any-purpose and maskable launcher icons", () => {
+    expect(manifest.icons.every((icon: { type: string }) => icon.type === "image/png")).toBe(true)
     expect(manifest.icons).toEqual(
       expect.arrayContaining([
-        expect.objectContaining({ src: "/icon-192.png", sizes: "192x192", purpose: "any" }),
-        expect.objectContaining({ src: "/icon-512.png", sizes: "512x512", purpose: "any" }),
+        expect.objectContaining({ src: "/icon-192.png?v=2", sizes: "192x192", purpose: "any" }),
+        expect.objectContaining({ src: "/icon-512.png?v=2", sizes: "512x512", purpose: "any" }),
         expect.objectContaining({
-          src: "/icon-maskable-192.png",
+          src: "/icon-maskable-192.png?v=2",
           sizes: "192x192",
           purpose: "maskable",
         }),
         expect.objectContaining({
-          src: "/icon-maskable-512.png",
+          src: "/icon-maskable-512.png?v=2",
           sizes: "512x512",
           purpose: "maskable",
         }),
@@ -102,7 +103,7 @@ describe("PWA icons", () => {
 
   it("uses a correctly sized Apple touch icon", () => {
     expect(html).toContain(
-      '<link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />',
+      '<link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png?v=2" />',
     )
     const icon = readPng("apple-touch-icon.png")
     expect([icon.width, icon.height]).toEqual([180, 180])
@@ -117,6 +118,14 @@ describe("PWA icons", () => {
   ])("renders %s at full canvas size", (path, size) => {
     const icon = readPng(path)
     expect([icon.width, icon.height]).toEqual([size, size])
+    for (const x of [0, size - 1]) {
+      for (const y of [0, size - 1]) {
+        const corner = icon.pixel(x, y)
+        expect(corner.alpha).toBe(255)
+        expect(corner.red).toBeGreaterThan(200)
+        expect(corner.blue).toBeLessThan(60)
+      }
+    }
     const center = icon.pixel(Math.floor(size / 2), Math.floor(size / 2))
     expect(center.alpha).toBe(255)
     expect(center.red).toBeGreaterThan(200)
