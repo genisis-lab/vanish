@@ -86,6 +86,8 @@ export interface SessionRequest {
   participantId: string
   /** Per-device proof binding this participant id to the caller. */
   participantProof: string
+  /** This device has the room on screen right now, so it needs no Web Push. */
+  active?: boolean
 }
 
 export interface ValidateInviteRequest {
@@ -186,6 +188,8 @@ export interface PostMessageRequest {
     kind: MessageKind
     ttlMs?: number
     burn?: boolean
+    /** Send no Web Push for this message (cover-traffic decoys nobody sees). */
+    quiet?: boolean
   }
 }
 
@@ -230,6 +234,8 @@ export interface ListMessagesRequest {
   markReadFor?: string
   /** Return buffered signalling frames (typing/seen) newer than this server time. */
   signalsSince?: number
+  /** This device has the room on screen right now, so it needs no Web Push. */
+  active?: boolean
 }
 
 export interface ReadReceiptRequest {
@@ -377,6 +383,34 @@ export interface PushUnsubscribeRequest {
   endpoint: string
 }
 
+/** Ask the room to send one test notification to this device's registration. */
+export interface PushTestRequest {
+  roomId: string
+  accessProof: string
+  participantId: string
+  participantProof: string
+  endpoint: string
+  /** Wait this long first (capped server-side), so the app can be put away. */
+  delayMs?: number
+}
+
+export interface PushTestResponse {
+  /** HTTP status from the push service: 201 means it accepted the message. */
+  status: number
+}
+
+/** Why the server can't send background notifications, when it can't. */
+export type PushProblem = "missing" | "bad-public-key" | "bad-private-key" | "key-mismatch"
+
+/** GET /api/push/vapid: the key the room worker signs pushes with. */
+export interface PushConfigResponse {
+  /** base64url VAPID public key, or "" when background push is off. */
+  publicKey: string
+  /** False when the worker can't send pushes; `problem` says why. */
+  ready?: boolean
+  problem?: PushProblem
+}
+
 export interface ApiError {
   error: string
 }
@@ -403,6 +437,11 @@ export type RealtimeFrame =
     }
   | { t: "signal"; event: { type: string; envelope?: string; participantId: string } }
   | { t: "seen"; participantId: string; lastSeen: number; messageIds?: string[] }
+  /**
+   * Client to server only: this device has the room on screen (visible and
+   * focused) or not. While it does, the room sends it no Web Push.
+   */
+  | { t: "attention"; active: boolean }
   | { t: "room-updated"; room: PublicRoomState }
   /** These messages no longer expire (the chat switched to "never" and kept them). */
   | { t: "kept"; messageIds: string[] }

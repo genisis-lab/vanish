@@ -147,18 +147,16 @@
 
 /* ============================================================
    Mobile viewport / keyboard handling
-   The chat shell is a fixed surface sized to visualViewport.height (republished
-   by syncViewport as --app-vh), so it always overlays exactly the area the user
-   can see above the on-screen keyboard. Sizing the shell to the visible area is
-   what keeps the composer just above the keyboard. We intentionally pin to
-   top: 0 (NOT visualViewport.offsetTop): on iOS fixed elements already track the
-   visual viewport, so adding offsetTop double-counts and pushes the composer
-   off-screen (most visibly in a standalone PWA).
+   The chat shell fills the fixed body (the layout viewport). While a text
+   field is focused and the on-screen keyboard covers the bottom of the
+   screen, src/lib/keyboardViewport.ts sets --app-vh to the height left above
+   the keyboard, so the composer sits just above it. min() keeps the shell
+   from ever growing past the body, which also covers browsers that shrink
+   the layout viewport for the keyboard themselves. The shell stays pinned to
+   top: 0 (not visualViewport.offsetTop) and the window scroll is held at 0.
    ============================================================ */
 :root {
-  --app-vh: 100svh;
-  --kb: 0px;
-  --vv-top: 0px;
+  --app-vh: 100%;
 }
 html:has(.chat),
 body:has(.chat) {
@@ -176,9 +174,8 @@ body:has(.chat) {
   top: 0;
   left: 0;
   right: 0;
-  height: var(--app-vh);
+  height: min(100%, var(--app-vh));
   min-height: 0;
-  padding-bottom: var(--kb);
   overflow: hidden;
 }
 .chat {

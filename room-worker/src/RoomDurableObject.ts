@@ -31,6 +31,7 @@ import type {
   PostMessageRequest,
   PruneRequest,
   PushSubscribeRequest,
+  PushTestRequest,
   PushUnsubscribeRequest,
   ReactRequest,
   ReportMessageRequest,
@@ -69,7 +70,15 @@ import {
   MESSAGE_RATE_WINDOW_MS,
   UPLOAD_TOKEN_TTL_MS,
 } from "../../shared/constants"
-import { sendWebPush, type PushSubscription, type VapidKeys } from "./webpush"
+import {
+  checkVapidKeys,
+  MAX_PUSH_TTL_SECONDS,
+  normalizeVapidSubject,
+  sendWebPush,
+  type PushSubscription,
+  type VapidKeys,
+  type VapidProblem,
+} from "./webpush"
 
 export interface RoomEnv {
   MEDIA: R2Bucket
@@ -94,11 +103,19 @@ export interface ModerationReport {
 interface Session {
   ws: WebSocket
   participantId: string
+  /** Last "attention" report from this socket; absent for clients too old to send one. */
+  attention?: Attention
+}
+
+/** Whether a device has the room on screen (visible and focused), and when it said so. */
+interface Attention {
+  active: boolean
+  at: number
 }
 
 // A stored Web Push registration. The endpoint + keys are opaque routing data
-// for the push service; participantId lets us skip pushing to someone who is
-// already connected over a live socket or has a fresh visible-room heartbeat.
+// for the push service; participantId lets us skip the sender and anyone who
+// has the room on screen right now.
 interface PushRecord {
   sub: PushSubscription
   participantId: string
@@ -117,7 +134,13 @@ interface UploadReservation {
 const PUSH_KEY = "pushSubs"
 const RATE_KEY = "rateWindows"
 const UPLOAD_RESERVATIONS_KEY = "uploadReservations"
-const PUSH_FOREGROUND_SUPPRESS_MS = 30_000
+// A device that says it has the room on screen gets no push for this long after
+// it last said so. Open clients repeat it every 20 s and take it back the moment
+// they are hidden, so a socket that silently died (a locked phone often keeps
+// one looking open) stops holding pushes back within this window.
+export const ATTENTION_LEASE_MS = 45_000
+// Longest wait a test notification may ask for before it is sent.
+const MAX_PUSH_TEST_DELAY_MS = 10_000
 // Contact URI sent to push services when the VAPID_SUBJECT secret is unset.
 // Deployments should set VAPID_SUBJECT to their own mailto: or https: contact.
 const DEFAULT_VAPID_SUBJECT = "https://github.com/genisis-lab/vanish"
@@ -148,6 +171,12 @@ export class RoomDurableObject {
   // Lazily-loaded Web Push registrations, keyed by endpoint. Persisted so they
   // survive hibernation; null until first read.
   private pushSubs: Map<string, PushRecord> | null = null
+  // Attention reported over HTTP by clients on the polling fallback. In memory
+  // only: polling keeps the object awake, and losing it just means a push.
+  private httpAttention = new Map<string, Attention>()
+  // VAPID keys checked once per instance (the secrets can't change under it).
+  private vapidState: Promise<{ vapid: VapidKeys | null; problem: VapidProblem | null }> | null =
+    null
   private loaded = false
   // Participants counted as present at the last presence broadcast, so the next
   // one can name who dropped out. In-memory only: after hibernation the first
@@ -170,9 +199,16 @@ export class RoomDurableObject {
       this.uploadReservations = new Map(Object.entries(reservations ?? {}))
       // Cloudflare retains accepted sockets while this object hibernates.
       for (const ws of this.state.getWebSockets()) {
-        const attachment = ws.deserializeAttachment() as { participantId?: unknown } | null
+        const attachment = ws.deserializeAttachment() as {
+          participantId?: unknown
+          attention?: unknown
+        } | null
         if (typeof attachment?.participantId === "string") {
-          this.sessions.add({ ws, participantId: attachment.participantId })
+          this.sessions.add({
+            ws,
+            participantId: attachment.participantId,
+            attention: readAttention(attachment.attention),
+          })
         } else {
           ws.close(1011, "Missing session")
         }
@@ -264,6 +300,10 @@ export class RoomDurableObject {
           return this.opPushSubscribe(body as unknown as PushSubscribeRequest)
         case "push-unsubscribe":
           return this.opPushUnsubscribe(body as unknown as PushUnsubscribeRequest)
+        case "push-test":
+          return this.opPushTest(body as unknown as PushTestRequest)
+        case "push-config":
+          return this.opPushConfig()
         case "delete":
           return this.opDelete(body as { accessProof: string; ownerProof?: string })
         default:
@@ -504,6 +544,7 @@ export class RoomDurableObject {
     if (!(await this.registerParticipantProof(req))) {
       return json({ error: "bad participant proof" }, 403)
     }
+    this.noteHttpAttention(req.participantId, req.active, now)
     await this.persist()
     this.broadcast(this.presenceFrame(now))
     return json({ room: this.core.publicState(now) })
@@ -767,6 +808,9 @@ export class RoomDurableObject {
     if (req.message.burn !== undefined && typeof req.message.burn !== "boolean") {
       return json({ error: "bad burn setting" }, 400)
     }
+    if (req.message.quiet !== undefined && typeof req.message.quiet !== "boolean") {
+      return json({ error: "bad message" }, 400)
+    }
     const room = this.core.getRoom()
     if (!room) return json({ error: "not found" }, 404)
     if (!this.validMediaRefs(req.message.media, room.roomId)) {
@@ -826,8 +870,8 @@ export class RoomDurableObject {
     }
     this.broadcast({ t: "message", message })
     // Wake background/closed devices via Web Push. Fire-and-forget so it never
-    // blocks the send; only real content triggers it.
-    this.state.waitUntil(this.sendPushNotifications(message))
+    // blocks the send. Decoys ask for no push: nobody would see them.
+    if (!req.message.quiet) this.state.waitUntil(this.sendPushNotifications(message))
     await this.enforceMessageCap(now)
     await this.persist()
     await this.scheduleSweep()
@@ -966,6 +1010,7 @@ export class RoomDurableObject {
       return json({ error: "banned" }, 403)
     }
     const now = Date.now()
+    this.noteHttpAttention(req.participantId, req.active, now)
     const swept = this.core.sweep(now)
     if (swept.orphanObjectKeys.length) await this.deleteObjects(swept.orphanObjectKeys)
     let messages = this.core.list(now)
@@ -1254,11 +1299,33 @@ export class RoomDurableObject {
     await this.state.storage.put(PUSH_KEY, Object.fromEntries(this.pushSubs))
   }
 
-  private vapid(): VapidKeys | null {
-    const publicKey = this.env.VAPID_PUBLIC_KEY
-    const privateKey = this.env.VAPID_PRIVATE_KEY
-    if (!publicKey || !privateKey) return null
-    return { publicKey, privateKey, subject: this.env.VAPID_SUBJECT || DEFAULT_VAPID_SUBJECT }
+  // The keys pushes are signed with, or null (with the reason) when push is off
+  // or misconfigured. Secrets pasted with a trailing newline are tidied here:
+  // the public key also goes into a header, where a newline breaks the request.
+  private vapidConfig(): Promise<{ vapid: VapidKeys | null; problem: VapidProblem | null }> {
+    this.vapidState ??= (async () => {
+      const publicKey = this.env.VAPID_PUBLIC_KEY?.trim()
+      const privateKey = this.env.VAPID_PRIVATE_KEY?.trim()
+      const problem = await checkVapidKeys(publicKey, privateKey)
+      if (problem || !publicKey || !privateKey) {
+        if (problem !== "missing") {
+          console.error(JSON.stringify({ event: "push.vapid_invalid", problem }))
+        }
+        return { vapid: null, problem: problem ?? "missing" }
+      }
+      const subject = normalizeVapidSubject(this.env.VAPID_SUBJECT, DEFAULT_VAPID_SUBJECT)
+      return { vapid: { publicKey, privateKey, subject }, problem: null }
+    })()
+    return this.vapidState
+  }
+
+  // The public key clients must subscribe with: always the one this worker
+  // signs with, so the Pages copy of the key can never drift out of step.
+  private async opPushConfig(): Promise<Response> {
+    const { vapid, problem } = await this.vapidConfig()
+    return json(
+      vapid ? { publicKey: vapid.publicKey, ready: true } : { publicKey: "", ready: false, problem },
+    )
   }
 
   private async opPushSubscribe(req: PushSubscribeRequest): Promise<Response> {
@@ -1293,7 +1360,11 @@ export class RoomDurableObject {
       }
       if (oldestKey) subs.delete(oldestKey)
     }
-    subs.set(s.endpoint, { sub: s, participantId: req.participantId, at: Date.now() })
+    const sub: PushSubscription = {
+      endpoint: s.endpoint,
+      keys: { p256dh: s.keys.p256dh, auth: s.keys.auth },
+    }
+    subs.set(s.endpoint, { sub, participantId: req.participantId, at: Date.now() })
     await this.savePushSubs()
     return json({ ok: true })
   }
@@ -1311,38 +1382,128 @@ export class RoomDurableObject {
     return json({ ok: true })
   }
 
-  // Best-effort background fan-out. Skips the sender, anyone currently
-  // connected over a live socket (they already got the realtime frame), and
-  // anyone with a fresh room heartbeat (mobile/polling fallback while visible).
-  // Payloads carry no message content — the server can't read it anyway.
+  // Send one test notification to the caller's own registration and report
+  // what the push service said, so a person can check the whole path from
+  // their phone. The optional delay gives them time to put the app away.
+  private async opPushTest(req: PushTestRequest): Promise<Response> {
+    if (!(await this.verifyProof(req.accessProof))) return json({ error: "forbidden" }, 403)
+    if (!this.validId(req.participantId)) return json({ error: "bad participant" }, 400)
+    if (!(await this.verifyParticipantProof(req))) {
+      return json({ error: "bad participant proof" }, 403)
+    }
+    if (this.core.isBanned(req.participantId)) return json({ error: "banned" }, 403)
+    const room = this.core.getRoom()
+    if (!room) return json({ error: "not found" }, 404)
+    if (!this.validOptionalNumber(req.delayMs)) return json({ error: "bad delay" }, 400)
+    const { vapid, problem } = await this.vapidConfig()
+    if (!vapid) return json({ error: "push not configured", problem }, 503)
+    const subs = await this.getPushSubs()
+    const rec = typeof req.endpoint === "string" ? subs.get(req.endpoint) : undefined
+    if (!rec || rec.participantId !== req.participantId) {
+      return json({ error: "not registered" }, 404)
+    }
+    if (!(await this.allowRate(`push-test:${req.participantId}`, Date.now(), 3))) {
+      return json({ error: "rate limited" }, 429)
+    }
+    const delay = Math.max(0, Math.min(MAX_PUSH_TEST_DELAY_MS, Math.floor(req.delayMs ?? 0)))
+    if (delay) await new Promise((resolve) => setTimeout(resolve, delay))
+    const payload = JSON.stringify({ t: "test", room: room.roomId })
+    const status = await this.deliverPush(rec, payload, 60)
+    if (status === 404 || status === 410) {
+      subs.delete(rec.sub.endpoint)
+      await this.savePushSubs()
+    }
+    return json({ status })
+  }
+
+  // Would a push to this participant be redundant? True while one of their
+  // devices has the room on screen: a socket or poll that said so within the
+  // lease. Sockets from clients too old to report attention (connected without
+  // attn=1) keep the old rule, an open socket counts as watching, until those
+  // clients update.
+  private isAttentive(participantId: string, now: number): boolean {
+    let unreported = false
+    for (const s of this.sessions) {
+      if (s.participantId !== participantId) continue
+      if (!s.attention) {
+        unreported = true
+        continue
+      }
+      if (s.attention.active && now - s.attention.at <= ATTENTION_LEASE_MS) return true
+    }
+    const polled = this.httpAttention.get(participantId)
+    if (polled?.active && now - polled.at <= ATTENTION_LEASE_MS) return true
+    return unreported
+  }
+
+  private noteHttpAttention(participantId: string, active: unknown, now: number): void {
+    if (typeof active !== "boolean") return
+    this.httpAttention.set(participantId, { active, at: now })
+  }
+
+  // Best-effort background fan-out to everyone but the sender and the devices
+  // that have the room on screen. A device that is merely connected (a phone
+  // in a pocket often keeps its socket) still gets the push. Payloads carry no
+  // message content — the server can't read it anyway — only the room and the
+  // message id, which lets the device avoid alerting twice for one message.
   private async sendPushNotifications(message: StoredMessage): Promise<void> {
-    const vapid = this.vapid()
+    if (message.kind === "system") return
+    const { vapid } = await this.vapidConfig()
     if (!vapid) return
     const subs = await this.getPushSubs()
     if (subs.size === 0) return
-    const now = Date.now()
-    const connected = new Set<string>()
-    for (const s of this.sessions) connected.add(s.participantId)
     const room = this.core.getRoom()
-    const payload = JSON.stringify({ t: "msg", room: room?.roomId })
+    if (!room) return
+    const now = Date.now()
+    const ttl = pushTtlSeconds(message.expiresAt, now)
+    if (ttl === null) return
+    const payload = JSON.stringify({ t: "msg", room: room.roomId, id: message.id })
+    const targets = Array.from(subs.values()).filter(
+      (rec) =>
+        rec.participantId !== message.participantId &&
+        !this.core.isBanned(rec.participantId) &&
+        !this.isAttentive(rec.participantId, now),
+    )
     const dead: string[] = []
     await Promise.all(
-      Array.from(subs.values()).map(async (rec) => {
-        if (rec.participantId === message.participantId) return
-        if (connected.has(rec.participantId)) return
-        const lastSeen = this.core.participantLastSeen(rec.participantId)
-        if (typeof lastSeen === "number" && now - lastSeen <= PUSH_FOREGROUND_SUPPRESS_MS) return
-        try {
-          const status = await sendWebPush(rec.sub, payload, vapid)
-          if (status === 404 || status === 410) dead.push(rec.sub.endpoint)
-        } catch {
-          /* best effort */
-        }
+      targets.map(async (rec) => {
+        const status = await this.deliverPush(rec, payload, ttl)
+        if (status === 404 || status === 410) dead.push(rec.sub.endpoint)
       }),
     )
     if (dead.length) {
       for (const ep of dead) subs.delete(ep)
       await this.savePushSubs()
+    }
+  }
+
+  // One push, with failures logged by push service and status only: the
+  // endpoint itself is a capability for that device and stays out of logs.
+  private async deliverPush(rec: PushRecord, payload: string, ttlSeconds: number): Promise<number> {
+    const { vapid } = await this.vapidConfig()
+    if (!vapid) return 0
+    let service = "unknown"
+    try {
+      service = new URL(rec.sub.endpoint).hostname
+    } catch {
+      /* validated on subscribe */
+    }
+    try {
+      const result = await sendWebPush(rec.sub, payload, vapid, { ttlSeconds })
+      if (result.status < 200 || result.status >= 300) {
+        console.warn(
+          JSON.stringify({
+            event: "push.rejected",
+            service,
+            status: result.status,
+            reason: result.reason,
+          }),
+        )
+      }
+      return result.status
+    } catch (err) {
+      console.warn(JSON.stringify({ event: "push.failed", service, error: String(err) }))
+      return 0
     }
   }
 
@@ -1398,12 +1559,19 @@ export class RoomDurableObject {
       return new Response("too many participant connections", { status: 429 })
     }
 
+    // Clients that report attention say so when connecting (attn=1), and their
+    // socket counts as away until the first report, which follows at once.
+    // Otherwise a socket the client never got to use (a handshake that failed
+    // halfway) would hold back this device's pushes for as long as it stays
+    // open. Older clients never report: their open socket counts as watching.
+    const attention: Attention | undefined =
+      url.searchParams.get("attn") === "1" ? { active: false, at: now } : undefined
     const pair = new WebSocketPair()
     const client = pair[0]
     const server = pair[1]
-    server.serializeAttachment({ participantId })
+    server.serializeAttachment(attention ? { participantId, attention } : { participantId })
     this.state.acceptWebSocket(server)
-    const session: Session = { ws: server, participantId }
+    const session: Session = { ws: server, participantId, attention }
     this.sessions.add(session)
     this.core.touchParticipant(participantId, now)
 
@@ -1471,6 +1639,21 @@ export class RoomDurableObject {
     if (this.core.isBanned(session.participantId)) return
     const now = Date.now()
     this.core.touchParticipant(session.participantId, now)
+    if (frame.t === "attention") {
+      // Never relayed. Kept on the socket's attachment so it survives
+      // hibernation, which happens between the client's 20 s reminders.
+      if (typeof frame.active !== "boolean") return
+      session.attention = { active: frame.active, at: now }
+      try {
+        session.ws.serializeAttachment({
+          participantId: session.participantId,
+          attention: session.attention,
+        })
+      } catch {
+        /* the socket is closing; its attention no longer matters */
+      }
+      return
+    }
     if (frame.t === "signal") {
       if (!frame.event || typeof frame.event.type !== "string") return
       if (!(await this.allowRate(`sig:${session.participantId}`, now, SIGNAL_RATE_LIMIT))) return
@@ -1623,4 +1806,23 @@ function json(body: unknown, status = 200): Response {
     status,
     headers: { "content-type": "application/json", "cache-control": "no-store" },
   })
+}
+
+// An attention report restored from a socket attachment after hibernation.
+function readAttention(value: unknown): Attention | undefined {
+  const a = value as Partial<Attention> | null | undefined
+  return a && typeof a.active === "boolean" && typeof a.at === "number"
+    ? { active: a.active, at: a.at }
+    : undefined
+}
+
+/**
+ * How long a push service may hold the ping for an offline device: until the
+ * message itself disappears (a notification for a message that is already gone
+ * only confuses), and at most a day. Null when it has already expired.
+ */
+export function pushTtlSeconds(expiresAt: number | null, now: number): number | null {
+  if (expiresAt === null) return MAX_PUSH_TTL_SECONDS
+  const left = Math.floor((expiresAt - now) / 1000)
+  return left > 0 ? Math.min(MAX_PUSH_TTL_SECONDS, left) : null
 }

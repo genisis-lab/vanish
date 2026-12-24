@@ -92,11 +92,14 @@ see [Staying safe and verifying who you're talking to](SAFETY-AND-IDENTITY.md).
   button appears when you scroll up. Leave notices name who left when the server can tell.
 - **Disappearing messages** — a chat-wide timer any member can change (or "Never" to keep
   messages until you delete them), optional burn-after-read, and an optional whole-room self-destruct.
-- **Per-room alerts** — all messages, only @mentions, or muted, per device. (Background Web
-  Push stays content-free, so it can't tell mentions apart.)
-- **Background notifications** — Web Push wakes you for new messages when Vanish is hidden,
-  minimized, backgrounded, or fully closed; while any Vanish window is visibly open,
-  notifications stay silent and the in-app UI handles activity (see below).
+- **Per-room alerts** — all messages, only @mentions, or muted, per device. A muted room
+  sends this device no background push at all. (Background Web Push stays content-free, so it
+  can't tell mentions apart: while Vanish is closed, a mentions-only room still pings for every
+  message.)
+- **Background notifications** — Web Push wakes you for new messages whenever that room isn't
+  on screen: Vanish in the background, another room open, the phone locked, or the app fully
+  closed. The room you're looking at stays quiet (see below). On iPhone and iPad this needs
+  iOS 16.4 or later, with Vanish added to the Home Screen and opened from there.
 - **Installable everywhere** — runs as an offline-capable PWA with browser install prompts,
   mobile Home Screen guidance, refresh-on-new-build, and a native iOS/Android shell via Capacitor (see
   [NATIVE.md](NATIVE.md)).
@@ -109,21 +112,42 @@ see [Staying safe and verifying who you're talking to](SAFETY-AND-IDENTITY.md).
 
 ## Notifications across rooms
 
-Notifications are designed to avoid duplicate alerts while you are actively using Vanish:
+Vanish notifies you about every room you've saved, except the one you're looking at:
 
-- If any Vanish window is **visible in the foreground** — whether you're in the active room,
-  another room, the home screen, or the vault lock screen — system push notifications stay
-  silent. The running app handles messages with the live UI, unread counts, sounds, and jump
-  pills.
-- If Vanish is **hidden, minimized, backgrounded, or fully closed**, a message in any room
-  you've joined can raise a background push notification.
-- Push payloads are **content-free** (`{ "t": "msg", "room": <id> }`). The server can't read
-  your messages, so the notification is a generic “new encrypted message” ping that opens the
-  app to decrypt locally.
-- Toggle notifications per session with the bell icon. Turning them off unsubscribes this
-  browser, and the server prunes dead subscriptions automatically. Background push requires
-  VAPID keys to be configured at deploy time (see [DEPLOY.md](DEPLOY.md#5-optional-turn-on-background-notifications)); without them, in-app and
-  on-screen notifications still work.
+- **The room on screen stays quiet.** Each open copy of Vanish tells its room whether it has
+  the room on screen (visible and focused). The room sends that device no push while it says
+  so. The report lapses after 45 seconds unless the app repeats it (open apps do, every 20
+  seconds), so a phone that locks without saying so still gets the next message.
+- **Everything else notifies:** Vanish in the background, another room or the home screen on
+  screen, the phone locked, or the app fully closed. Being connected doesn't count as looking:
+  phones often keep the connection open for a while after you switch away.
+- **One notification per room.** Pushes and the notifications the running app shows itself
+  share one notification per room and remember which messages it covers, so a message never
+  alerts twice. Later messages update it ("3 new encrypted messages").
+- **Tapping a notification opens that room**, in the window you already have open or a new one.
+- **Pushes are content-free** (`{ "t": "msg", "room": <id>, "id": <message id> }`). The server
+  can't read your messages, so the notification is a generic "New encrypted message" ping.
+  When the app is running in the background it has already decrypted the message, and shows the
+  sender and text instead (never for read-once messages). A push service holds the ping for an
+  offline device only until the message itself would disappear, and at most a day.
+- **iPhone and iPad** only offer notifications to Vanish added to the Home Screen (iOS 16.4 or
+  later) and opened from there; in a Safari tab the app explains this instead. WebKit cancels a
+  device's push subscription after pushes that show nothing, so on Apple devices every push
+  shows something: when you're looking at that room, a silent notification that is removed at
+  once.
+- **Turning them on** happens from a tap, which browsers require before they ask for
+  permission: the banner in a chat, or **Room actions → Appearance & notifications**. It also
+  signs this device up with your other saved rooms. **Send a test notification** in the same
+  place checks the whole path: the room asks the push service to deliver a test to this device
+  and the app reports whether it was accepted.
+- **Turning them off** drops this device's push subscription, so every room stops. Muting a
+  room, forgetting it, or wiping the vault stops its pushes too. Decoy messages and chat
+  notices (like timer changes) never push.
+- Background push needs VAPID keys on the room worker (see
+  [DEPLOY.md](DEPLOY.md#5-optional-turn-on-background-notifications)). The app gets the public
+  key from the worker itself, so a missing key or one that doesn't match its private key shows
+  up in the app as "This server can't send notifications yet" instead of silence. Without keys,
+  the app still notifies while it's running.
 
 ---
 
@@ -223,8 +247,8 @@ browser ──(ciphertext)──▶ Pages Functions ──(service binding)─�
   protected by a 128-bit pairing secret; it never touches the server.
 - Plaintext is size-padded before encryption, so ciphertext and stored object sizes reveal
   little about message or file length.
-- Background push notifications are **content-free** — they carry only a room id, never message
-  text — and the device decrypts locally after you open the app.
+- Background push notifications are **content-free** — they carry only a room id and a message
+  id, never message text — and the device decrypts locally.
 - Static front-end assets are protected with **Subresource Integrity** (SHA-384 hashes injected
   at build time), so your browser refuses to run any script or stylesheet whose bytes have been
   altered in transit or at the edge.

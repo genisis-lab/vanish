@@ -15,7 +15,10 @@ import type {
   PostMessageRequest,
   PruneRequest,
   PublicRoomState,
+  PushConfigResponse,
   PushSubscribeRequest,
+  PushTestRequest,
+  PushTestResponse,
   PushUnsubscribeRequest,
   ReactRequest,
   ReportMessageRequest,
@@ -193,6 +196,8 @@ export const api = {
     accessProof: string
     participantId: string
     participantProof: string
+    /** This device has the room on screen; the room then holds back Web Push. */
+    active?: boolean
   }) {
     return post<{ room: PublicRoomState }>("/api/session", body)
   },
@@ -226,14 +231,18 @@ export const api = {
   broadcast(body: BroadcastRequest) {
     return post<{ ok: boolean }>("/api/broadcast", body)
   },
-  pushVapid() {
-    return get<{ publicKey: string }>("/api/push/vapid")
+  pushVapid(roomId?: string) {
+    const query = roomId ? "?room=" + encodeURIComponent(roomId) : ""
+    return get<PushConfigResponse>("/api/push/vapid" + query)
   },
   pushSubscribe(body: PushSubscribeRequest) {
     return post<{ ok: boolean }>("/api/push/subscribe", body)
   },
   pushUnsubscribe(body: PushUnsubscribeRequest) {
     return post<{ ok: boolean }>("/api/push/unsubscribe", body)
+  },
+  pushTest(body: PushTestRequest) {
+    return post<PushTestResponse>("/api/push/test", body)
   },
   signUpload(body: SignUploadRequest, signal?: AbortSignal) {
     return post<SignUploadResponse>("/api/uploads/sign", body, signal)

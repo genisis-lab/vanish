@@ -53,6 +53,10 @@ A few things worth knowing once you're in:
   number. See [Staying safe and verifying people](docs/SAFETY-AND-IDENTITY.md).
 - **Owners** (whoever created the room) can set a topic, pin a message for everyone, ban
   people, lock the timer, and delete the room.
+- **Notifications** are one tap away: **Turn on** in the banner, or **Room actions →
+  Appearance & notifications**, where **Send a test notification** checks they reach you. On
+  iPhone and iPad, add Vanish to your Home Screen (Share → Add to Home Screen) and open it
+  from there first; Safari tabs can't get notifications.
 
 ## Run it on your computer
 

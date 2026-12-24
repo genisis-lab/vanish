@@ -94,6 +94,9 @@ export class Realtime {
   // before one of them can't undo it.
   private roomFrames = 0
   private presenceFrames = 0
+  // Whether this device has the room on screen (visible and in use). The room
+  // holds back Web Push for this participant only while that is true.
+  private attentive = false
 
   constructor(session: RoomSession, handlers: RealtimeHandlers) {
     this.session = session
@@ -120,6 +123,40 @@ export class Realtime {
       }
     }
     this.setState("closed")
+  }
+
+  /** Whether the room was last told it is on screen here. */
+  get active(): boolean {
+    return this.attentive
+  }
+
+  /**
+   * Tell the room whether it is on screen here. Sent the moment it changes, so
+   * a phone that is locked or switched away gets pushes again right away. On
+   * the polling fallback every poll carries it, and leaving polls at once: a
+   * phone may stop running the page any moment after it is put away.
+   */
+  setAttention(active: boolean): void {
+    if (this.attentive === active) return
+    this.attentive = active
+    if (!this.sendAttention() && !active && this.pollTimer !== null) void this.sync()
+  }
+
+  /** Repeat it, so the room's 45 s lease on "on screen" doesn't run out. */
+  renewAttention(): void {
+    this.sendAttention()
+  }
+
+  /** Report attention over the socket; false when there is no open socket. */
+  private sendAttention(): boolean {
+    const ws = this.ws
+    if (!ws || ws.readyState !== WebSocket.OPEN) return false
+    try {
+      ws.send(JSON.stringify({ t: "attention", active: this.attentive }))
+      return true
+    } catch {
+      return false
+    }
   }
 
   /**
@@ -152,8 +189,10 @@ export class Realtime {
     // Built from runtime location (not a literal) so it works on any origin.
     // Only the (non-secret) room id rides in the URL now; the proofs go in the
     // WebSocket subprotocol so they never land in CDN/proxy/access logs.
+    // `attn=1` tells the room this client reports whether the room is on screen
+    // (see setAttention), so its socket alone doesn't hold back pushes.
     const proto = location.protocol === "https:" ? "wss" : "ws"
-    const params = new URLSearchParams({ room: this.session.invite.roomId })
+    const params = new URLSearchParams({ room: this.session.invite.roomId, attn: "1" })
     return proto + "://" + location.host + "/api/ws?" + params.toString()
   }
 
@@ -194,6 +233,7 @@ export class Realtime {
       this.stopPolling()
       this.socketGen++
       this.setState("live")
+      this.sendAttention()
       // The socket only carries what happens from now on. Fetch whatever was
       // sent while it was connecting or away.
       void this.sync()
@@ -340,6 +380,7 @@ export class Realtime {
         participantProof: this.session.participantProof,
         since,
         signalsSince: this.signalsSince ?? undefined,
+        active: this.attentive,
       })
       if (this.stopped) return
       this.cursor = Math.max(this.cursor, res.serverTime)

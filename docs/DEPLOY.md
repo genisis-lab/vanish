@@ -102,9 +102,8 @@ Web Push lets Vanish notify people when the app is closed. Generate a VAPID key 
 npx web-push generate-vapid-keys
 ```
 
-Put the keys on the **worker** (it signs and sends the pushes) and the **public key** on
-**Pages** (the client subscribes with it). Use the **same** public key in both places; the
-private key must **never** be placed on Pages.
+Put both keys on the **worker**, which signs and sends the pushes. The app asks the worker for
+the public key, so the two always match. The private key must **never** be placed on Pages.
 
 ```bash
 # Worker (Durable Object) — sends notifications
@@ -112,12 +111,23 @@ npx wrangler secret put VAPID_PUBLIC_KEY -c room-worker/wrangler.toml
 npx wrangler secret put VAPID_PRIVATE_KEY -c room-worker/wrangler.toml
 npx wrangler secret put VAPID_SUBJECT -c room-worker/wrangler.toml   # mailto:you@example.com or https://…
 
-# Pages — the client reads the public key to subscribe
+# Pages (optional) — only for app versions from before the worker served the key
 npx wrangler pages secret put VAPID_PUBLIC_KEY --project-name vanish
 ```
 
-> If VAPID is unset, Vanish still works. Background push is simply disabled, and in-app and
-> on-screen notifications keep working.
+`VAPID_SUBJECT` must be a plain `mailto:you@example.com` (no spaces, no angle brackets) or an
+`https://` address: Apple's push service rejects anything else. Vanish tidies the common slips
+(`mailto: you@example.com`, `<you@example.com>`) and falls back to the project's URL otherwise.
+The public and private key must come from the same pair; the worker checks that on start and,
+if they don't, sends nothing and logs `push.vapid_invalid`.
+
+To check it end to end, open a room on your phone, turn notifications on, then **Room actions →
+Appearance & notifications → Send a test notification** and lock the phone. The app reports
+what the push service said. Pushes the push service refuses are logged by the worker as
+`push.rejected` with the service's reason (`npx wrangler tail -c room-worker/wrangler.toml`).
+
+> If VAPID is unset, Vanish still works. Background push is simply disabled, and the app still
+> notifies while it's running.
 
 ### 6. Build and deploy the web app
 
@@ -139,8 +149,8 @@ To use your own domain, open the project in the Cloudflare dashboard and add it 
 Open the site, create a room, open the invite link in a second browser or private window,
 send a message, upload an image, record a voice note, set a room topic, edit and delete a
 message, ban and unban the second participant, prune, and delete the room. To check push,
-enable notifications, then confirm messages stay silent while Vanish is visibly open and raise
-a generic push only after the app is hidden or closed.
+enable notifications and send a test notification, then confirm messages stay silent while
+the room is on screen and notify once you switch away, lock the phone, or close the app.
 
 ## Deploying updates
 
@@ -170,9 +180,9 @@ deploys the current tip of `main`.
 | Variable | Where | Purpose |
 | --- | --- | --- |
 | `UPLOAD_SECRET` | Pages (secret) | Signs short-lived, object-scoped R2 upload capabilities |
-| `VAPID_PUBLIC_KEY` | Worker + Pages (secret) | Web Push public key; the client subscribes with it (same value in both places) |
+| `VAPID_PUBLIC_KEY` | Worker (secret); optionally Pages | Web Push public key. The app gets it from the worker; the Pages copy only serves app versions from before that |
 | `VAPID_PRIVATE_KEY` | Worker (secret) | Web Push private key that signs push messages — never place it on Pages |
-| `VAPID_SUBJECT` | Worker (secret) | VAPID contact URI (`mailto:…` or `https://…`) |
+| `VAPID_SUBJECT` | Worker (secret) | VAPID contact: a plain `mailto:you@example.com` or `https://…` address |
 | `VITE_APP_NAME` | Build-time (optional) | Override the app name |
 | `VITE_IPA_DOWNLOAD_URL` | Build-time (optional) | If set, shows the “Install the app” prompt and a Download IPA button |
 

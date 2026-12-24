@@ -32,6 +32,7 @@ import {
   type RememberedRoom,
 } from "../lib/vault"
 import { applyDeviceBundle, parseDeviceTransfer } from "../lib/deviceTransfer"
+import { unsubscribeSavedRoom } from "../lib/push"
 import { formatRelative, hueFromString, initials } from "../lib/format"
 import { IconButton, useToast } from "./ui"
 
@@ -424,6 +425,9 @@ export function Home({ prefs, onCreated, onJoinKey, onResume }: HomeProps) {
                         .then(() => toast("Invite key copied"))
                     }}
                     onForget={() => {
+                      // A forgotten room can't be reopened, so it must stop
+                      // sending this device notifications too.
+                      void unsubscribeSavedRoom(r)
                       vault.forget(r.roomId)
                       toast("Room forgotten")
                       setRooms(vault.list())
