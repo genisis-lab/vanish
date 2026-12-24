@@ -318,13 +318,15 @@ describe("who gets a push for a new message", () => {
   })
 
   it("lets the push service hold the ping only until the message disappears", async () => {
+    // Keep message creation and push delivery on the same millisecond.
+    vi.useFakeTimers({ toFake: ["Date"] })
+    vi.setSystemTime(new Date("2026-12-01T12:00:00Z"))
     const t = await setup()
     await t.subscribe("bob", await makeSubscriber(BOB))
     await t.post("alice", { ttlMs: 5 * 60_000 })
     await t.post("alice")
     const [short, long] = t.service.sent.map((p) => Number(p.headers.TTL))
-    expect(short).toBeGreaterThanOrEqual(299)
-    expect(short).toBeLessThanOrEqual(300)
+    expect(short).toBe(300)
     expect(long).toBe(MAX_PUSH_TTL_SECONDS)
   })
 })
