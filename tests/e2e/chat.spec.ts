@@ -143,9 +143,96 @@ test("two anonymous users chat, share media, prune, and delete", async ({ browse
   await encryptedAudio.click()
   await expect(bob.getByRole("button", { name: "Play voice note" })).toBeVisible({ timeout: 20_000 })
 
-  // Prune all visible messages from Ash's side.
+  // Any member can change the chat-wide timer. Ember (not the owner) turns it
+  // off and keeps the messages already here; Ash's timer updates live, a
+  // system line appears for both, and the old messages stop counting down.
+  const bobTimer = bob.getByLabel("Disappearing timer")
+  const aliceTimer = alice.getByLabel("Disappearing timer")
+  await expect(aliceTimer).toHaveValue(String(24 * 60 * 60 * 1000))
+  await expect(alice.locator(".chat-timer-chip")).toHaveText(/1d/)
+  const firstMessage = alice.locator(".msg", { hasText: PRIVATE_VALUES.message }).first()
+  await expect(firstMessage.getByLabel("Kept until deleted")).toHaveCount(0)
+  await bobTimer.selectOption({ label: "Never" })
+  await expect(bob.getByText(/Also keep the \d+ messages? already here\?/)).toBeVisible()
+  await bob.screenshot({ path: "test-results/screens/keep-prompt.png" })
+  await bob.getByRole("button", { name: "Keep them too" }).click()
+  await expect(aliceTimer).toHaveValue("0", { timeout: 10_000 })
+  await expect(
+    alice.getByText(/turned off disappearing messages and kept the ones already here/),
+  ).toBeVisible({ timeout: 10_000 })
+  await expect(bob.getByText(/^You turned off disappearing messages/)).toBeVisible()
+  await expect(bobTimer).toHaveValue("0")
+  await expect(alice.locator(".chat-timer-chip")).toHaveText(/Kept/)
+  await expect(firstMessage.getByLabel("Kept until deleted")).toBeVisible({ timeout: 10_000 })
+  await alice.screenshot({ path: "test-results/screens/kept-desktop.png" })
+  const desktop = alice.viewportSize()
+  await alice.setViewportSize({ width: 375, height: 812 })
+  await alice.screenshot({ path: "test-results/screens/kept-375.png" })
+  if (desktop) await alice.setViewportSize(desktop)
+
+  // Reactions reach the other side whether it holds a socket or is on the
+  // polling fallback (which only asks for what changed since its last poll).
+  const bobsCopy = bob.locator(".msg", { hasText: PRIVATE_VALUES.message }).first()
+  await bobsCopy.hover()
+  await bobsCopy.getByRole("button", { name: "Add reaction" }).click()
+  await bobsCopy.locator(".emoji-pop").getByRole("button", { name: "\u{1F44D}" }).click()
+  await expect(firstMessage.locator(".react-row")).toContainText("\u{1F44D} 1", { timeout: 10_000 })
+
+  // Mentions, formatting and links. Ember mentions Ash with a link; Ash sees the
+  // mention highlighted and must confirm before the link opens.
+  await bob
+    .getByRole("textbox", { name: "Encrypted message" })
+    .fill(`@${PRIVATE_VALUES.username} look **now** https://example.com/page`)
+  await bob.keyboard.press("Enter")
+  const mention = alice.locator(".msg.mentions-me")
+  await expect(mention).toBeVisible()
+  await expect(mention.locator("strong")).toHaveText("now")
+  await mention.getByRole("link", { name: "https://example.com/page" }).click()
+  await expect(alice.getByText("Open this link?")).toBeVisible()
+  await expect(alice.getByRole("link", { name: "Open link" })).toHaveAttribute(
+    "rel",
+    "noopener noreferrer nofollow",
+  )
+  await alice.getByRole("button", { name: "Cancel" }).click()
+  expect(ctx.pages()).toHaveLength(2)
+
+  // Ember edits that message in the composer (Up arrow), and Ash sees the edit.
+  await bob.getByRole("textbox", { name: "Encrypted message" }).click()
+  await bob.keyboard.press("ArrowUp")
+  await expect(bob.locator(".edit-bar")).toBeVisible()
+  await bob.keyboard.type(" please")
+  await bob.keyboard.press("Enter")
+  await expect(mention).toContainText("please", { timeout: 10_000 })
+  await expect(mention.locator(".edited-tag")).toBeVisible()
+
+  // Ember deletes a message after confirming in a sheet; Ash sees it go.
+  await bob.getByRole("textbox", { name: "Encrypted message" }).fill("sent by mistake")
+  await bob.keyboard.press("Enter")
+  await expect(alice.getByText("sent by mistake")).toBeVisible()
+  const mistake = bob.locator(".msg.mine", { hasText: "sent by mistake" })
+  await mistake.hover()
+  await mistake.getByRole("button", { name: "Delete message" }).click()
+  await bob
+    .getByRole("dialog", { name: "Delete this message?" })
+    .getByRole("button", { name: "Delete for everyone" })
+    .click()
+  await expect(alice.getByText("sent by mistake")).toHaveCount(0, { timeout: 10_000 })
+
+  // Ash (the owner) pins Ember's message; Ember sees the pinned banner.
+  await mention.hover()
+  await mention.getByRole("button", { name: "Pin message" }).click()
+  await expect(bob.locator(".pin-banner")).toContainText("look now")
+
+  // Ash locks the timer; Ember's timer becomes read-only.
   await alice.getByRole("button", { name: "Room actions" }).click()
-  await alice.getByRole("button", { name: /clear all visible/i }).click()
+  await alice.getByRole("button", { name: /timer changes: anyone/i }).click()
+  await alice.keyboard.press("Escape")
+  await expect(bobTimer).toBeDisabled({ timeout: 10_000 })
+
+  // Ash clears every message, after confirming.
+  await alice.getByRole("button", { name: "Room actions" }).click()
+  await alice.getByRole("button", { name: /clear all messages/i }).click()
+  await alice.getByRole("button", { name: "Clear for everyone" }).click()
   await expect(alice.getByText(PRIVATE_VALUES.message)).toHaveCount(0)
   await expect(bob.getByText(PRIVATE_VALUES.message)).toHaveCount(0, { timeout: 10_000 })
 

@@ -6,6 +6,7 @@
   "license": "MIT",
   "description": "Vanish — anonymous, end-to-end encrypted, ephemeral chat rooms on Cloudflare.",
   "scripts": {
+    "start": "node scripts/start.mjs",
     "dev": "vite",
     "build": "tsc -p tsconfig.build.json && vite build",
     "build:app": "vite build",
@@ -18,6 +19,7 @@
     "pages:deploy": "wrangler pages deploy dist",
     "worker:deploy": "wrangler deploy -c room-worker/wrangler.toml",
     "worker:dev": "wrangler dev -c room-worker/wrangler.toml",
+    "deploy": "npm run worker:deploy && npm run build && npm run pages:deploy",
     "cap:sync": "cap sync",
     "cap:ios": "cap open ios",
     "cap:android": "cap open android",
@@ -37,14 +39,18 @@
     "@types/react": "^19.2.18",
     "@types/react-dom": "^19.2.5",
     "@vitejs/plugin-react": "^6.1.0",
-    "happy-dom": "^20.11.12",
+    "happy-dom": "^21.0.4",
     "tsx": "^4.23.12",
     "typescript": "^7.0.2",
-    "vite": "^8.2.2",
+    "vite": "^8.4.5",
     "vitest": "^5.0.0",
     "wrangler": "^4.127.0"
   },
   "overrides": {
-    "nanoid": "3.3.17"
+    "undici@7": "7.30.2",
+    "sharp@0.35": "0.35.5",
+    "nanoid": "3.3.18",
+    "semver@7": "7.8.6",
+    "ws@8": "8.23.1"
   }
 }

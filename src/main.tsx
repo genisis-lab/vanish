@@ -2,6 +2,7 @@ import { StrictMode } from "react"
 import { createRoot } from "react-dom/client"
 import App from "./App"
 import { setupNativeShell } from "./lib/native"
+import { startKeyboardViewport } from "./lib/keyboardViewport"
 import { createUpdateReload } from "./lib/serviceWorkerUpdate"
 import "./styles/index.css"
 import "./styles/chat-refresh.css"
@@ -169,94 +170,10 @@ void setupNativeShell()
 
 // ---------- mobile keyboard / viewport ----------
 //
-// The chat shell is a position:fixed surface. To keep it glued to what the user
-// can actually see, we size it to the *visual* viewport (visualViewport.height)
-// and pin it to the visual viewport's top offset (visualViewport.offsetTop),
-// republished as the CSS vars --app-vh and --vv-top. iOS shrinks and/or offsets
-// the visual viewport when the on-screen keyboard opens; a shell that instead
-// spans the full (unshrinking) layout viewport gets its top slid off-screen,
-// flinging the composer to the top with empty space below it — the bug this
-// replaces. A rAF debounce (scheduleViewportSync) plus a sanity floor on the
-// height reading absorb the noisy resize/scroll events iOS fires on refocus.
-function syncViewport() {
-  const root = document.documentElement.style
-  const vv = window.visualViewport
-  const chatMounted = document.querySelector(".app > .chat")
-
-  if (!chatMounted || !vv) {
-    root.setProperty("--app-vh", "100svh")
-    root.setProperty("--kb", "0px")
-    root.setProperty("--vv-top", "0px")
-    return
-  }
-
-  // Size the shell to the *visual* viewport (the slice still visible above the
-  // keyboard) and pin it to that viewport's top offset, so the fixed panel
-  // always overlays exactly what the user can see and the composer stays parked
-  // just above the keyboard. Tracking visualViewport.offsetTop is the key fix:
-  // when the chat body can't scroll, iOS reveals the caret by shifting the
-  // visual viewport (not window.scrollY), which a full-layout-height shell
-  // cannot follow, so its top slid off-screen and flung the composer upward.
-  const layoutH = document.documentElement.clientHeight
-  const visibleH = Math.round(vv.height)
-  // Ignore transient near-zero readings iOS fires mid keyboard-animation, which
-  // would otherwise collapse the shell for a frame.
-  if (visibleH > 0 && visibleH >= layoutH * 0.25) {
-    root.setProperty("--app-vh", visibleH + "px")
-    root.setProperty("--vv-top", Math.max(0, Math.round(vv.offsetTop)) + "px")
-  }
-  root.setProperty("--kb", "0px")
-}
-
-// The real cause of "composer jumps to the top on the 2nd/3rd tap": the chat
-// shell is position:fixed, and iOS Safari scrolls the *window* to bring the
-// focused caret into view — even though body has overflow:hidden, which iOS
-// ignores for focus scrolling. That window scroll shifts the fixed panel up by
-// ~the keyboard height, flinging the composer toward the top with a gap down to
-// the keyboard. While the chat is mounted the window must never scroll (all
-// scrolling happens inside .messages), so we force it straight back to 0.
-function lockWindowScroll() {
-  if (!document.querySelector(".app > .chat")) return
-  if (window.scrollX !== 0 || window.scrollY !== 0) {
-    window.scrollTo(0, 0)
-  }
-}
-
-let viewportRaf = 0
-function scheduleViewportSync() {
-  // Undo any involuntary window scroll synchronously (before paint) so the
-  // panel never visibly jumps, then recompute sizing on the next frame.
-  lockWindowScroll()
-  if (viewportRaf) cancelAnimationFrame(viewportRaf)
-  viewportRaf = requestAnimationFrame(() => {
-    viewportRaf = 0
-    syncViewport()
-  })
-}
-
-syncViewport()
-window.visualViewport?.addEventListener("resize", scheduleViewportSync)
-window.visualViewport?.addEventListener("scroll", scheduleViewportSync)
-window.addEventListener("resize", scheduleViewportSync)
-window.addEventListener("orientationchange", scheduleViewportSync)
-window.addEventListener("focusin", () => {
-  // iOS performs its caret-reveal scroll a beat after focus; pin the window
-  // immediately and again over the next few hundred ms to absorb it.
-  lockWindowScroll()
-  scheduleViewportSync()
-  window.setTimeout(lockWindowScroll, 50)
-  window.setTimeout(lockWindowScroll, 150)
-  window.setTimeout(lockWindowScroll, 300)
-})
-// Keep the window pinned to the top whenever iOS tries to scroll it while the
-// chat shell is mounted (the caret-reveal scroll fires as a window scroll).
-window.addEventListener("scroll", lockWindowScroll, { passive: true })
-// iOS sometimes omits a final resize after dismissing the keyboard; re-sync on
-// blur (with a short delay) so the layout reliably returns to the bottom.
-window.addEventListener("focusout", () => {
-  scheduleViewportSync()
-  window.setTimeout(syncViewport, 250)
-})
+// Keeps the chat inside the part of the screen the on-screen keyboard leaves
+// visible, and pins the window scroll while the chat is open. See
+// src/lib/keyboardViewport.ts for why it can't just follow visualViewport.
+startKeyboardViewport(window, document)
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>

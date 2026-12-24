@@ -34,6 +34,12 @@ export interface StoredMessage {
   editedAt?: number | null
   /** Soft-delete tombstone time: the author removed this message for everyone. */
   deletedAt?: number | null
+  /**
+   * Server time of the last change after sending (edit, reaction, delete,
+   * kept). Polling clients only ask for what changed since their last poll,
+   * so without this they never saw edits, reactions or deletions.
+   */
+  updatedAt?: number
 }
 
 export interface PublicRoomState {
@@ -52,6 +58,10 @@ export interface PublicRoomState {
   hasOwner: boolean
   /** Participant ids the owner has banned. Opaque pseudonymous ids. */
   banned: string[]
+  /** Opaque encrypted pinned message (id + preview), set by the owner, or null. */
+  pinEnvelope: string | null
+  /** When true, only the owner can change the disappearing timer. */
+  timerLocked: boolean
 }
 
 // ---------- request/response payloads ----------
@@ -76,6 +86,8 @@ export interface SessionRequest {
   participantId: string
   /** Per-device proof binding this participant id to the caller. */
   participantProof: string
+  /** This device has the room on screen right now, so it needs no Web Push. */
+  active?: boolean
 }
 
 export interface ValidateInviteRequest {
@@ -98,6 +110,47 @@ export interface UpdateInviteRequest {
   burnAfterRead?: boolean
   /** Reset the room auto-destruct lifetime (ms from now). 0 disables it. */
   roomLifetimeMs?: number
+  /** Lock (true) or unlock (false) the disappearing timer to the owner only. */
+  lockTimer?: boolean
+}
+
+/**
+ * Any member: change the room's disappearing-message timer for everyone. The
+ * optional notice is an encrypted system message ("Sam set messages to
+ * disappear after 1h") that the server stores and relays like any message.
+ */
+export interface SetTimerRequest {
+  roomId: string
+  accessProof: string
+  participantId: string
+  participantProof: string
+  /** New room default TTL. NEVER_EXPIRE_TTL_MS (0) means never auto-delete. */
+  ttlMs: number
+  /** Required only while the owner has locked the timer. */
+  ownerProof?: string
+  notice?: { id: string; envelope: string }
+  /**
+   * With ttlMs "never": also stop the countdown on these messages already in
+   * the chat, the ones the client shows (read-once messages and deleted
+   * placeholders still expire; hidden decoy traffic is never listed).
+   */
+  keepIds?: string[]
+}
+
+export interface SetTimerResponse {
+  room: PublicRoomState
+  /** The stored notice, when one was sent and the timer actually changed. */
+  message?: StoredMessage
+  /** Messages whose countdown was cleared by keepIds. */
+  keptIds?: string[]
+}
+
+/** Owner-gated: pin a message (opaque envelope) or clear the pin with null. */
+export interface SetPinRequest {
+  roomId: string
+  accessProof: string
+  ownerProof: string
+  pinEnvelope: string | null
 }
 
 /** Owner-gated: set or clear the encrypted room topic/name. */
@@ -135,6 +188,8 @@ export interface PostMessageRequest {
     kind: MessageKind
     ttlMs?: number
     burn?: boolean
+    /** Send no Web Push for this message (cover-traffic decoys nobody sees). */
+    quiet?: boolean
   }
 }
 
@@ -179,6 +234,8 @@ export interface ListMessagesRequest {
   markReadFor?: string
   /** Return buffered signalling frames (typing/seen) newer than this server time. */
   signalsSince?: number
+  /** This device has the room on screen right now, so it needs no Web Push. */
+  active?: boolean
 }
 
 export interface ReadReceiptRequest {
@@ -326,6 +383,34 @@ export interface PushUnsubscribeRequest {
   endpoint: string
 }
 
+/** Ask the room to send one test notification to this device's registration. */
+export interface PushTestRequest {
+  roomId: string
+  accessProof: string
+  participantId: string
+  participantProof: string
+  endpoint: string
+  /** Wait this long first (capped server-side), so the app can be put away. */
+  delayMs?: number
+}
+
+export interface PushTestResponse {
+  /** HTTP status from the push service: 201 means it accepted the message. */
+  status: number
+}
+
+/** Why the server can't send background notifications, when it can't. */
+export type PushProblem = "missing" | "bad-public-key" | "bad-private-key" | "key-mismatch"
+
+/** GET /api/push/vapid: the key the room worker signs pushes with. */
+export interface PushConfigResponse {
+  /** base64url VAPID public key, or "" when background push is off. */
+  publicKey: string
+  /** False when the worker can't send pushes; `problem` says why. */
+  ready?: boolean
+  problem?: PushProblem
+}
+
 export interface ApiError {
   error: string
 }
@@ -344,9 +429,21 @@ export type RealtimeFrame =
       participantId: string
       envelope: string | null
     }
-  | { t: "presence"; participantCount: number }
+  | {
+      t: "presence"
+      participantCount: number
+      /** Participant ids that just dropped out of the presence window. */
+      left?: string[]
+    }
   | { t: "signal"; event: { type: string; envelope?: string; participantId: string } }
   | { t: "seen"; participantId: string; lastSeen: number; messageIds?: string[] }
+  /**
+   * Client to server only: this device has the room on screen (visible and
+   * focused) or not. While it does, the room sends it no Web Push.
+   */
+  | { t: "attention"; active: boolean }
   | { t: "room-updated"; room: PublicRoomState }
+  /** These messages no longer expire (the chat switched to "never" and kept them). */
+  | { t: "kept"; messageIds: string[] }
   | { t: "banned"; participantId: string }
   | { t: "room-deleted" }

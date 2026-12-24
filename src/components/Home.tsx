@@ -2,6 +2,7 @@ import { useEffect, useState } from "react"
 import {
   ArrowRight,
   Clock,
+  CodeXml,
   Flame,
   KeyRound,
   Lock,
@@ -31,6 +32,7 @@ import {
   type RememberedRoom,
 } from "../lib/vault"
 import { applyDeviceBundle, parseDeviceTransfer } from "../lib/deviceTransfer"
+import { unsubscribeSavedRoom } from "../lib/push"
 import { formatRelative, hueFromString, initials } from "../lib/format"
 import { IconButton, useToast } from "./ui"
 
@@ -47,6 +49,7 @@ const EXPIRY_OPTIONS: { id: InviteExpiryOption; label: string }[] = [
   { id: "7d", label: "7 days" },
 ]
 
+const SOURCE_CODE_URL = "https://github.com/genisis-lab/vanish"
 const ONBOARD_KEY = "vanish.onboarded.v1"
 const INSTALL_DISMISS_KEY = "vanish.pwa-install.dismissed.v1"
 
@@ -150,11 +153,23 @@ export function Home({ prefs, onCreated, onJoinKey, onResume }: HomeProps) {
           </span>
           Vanish
         </div>
-        <IconButton
-          icon={prefs.theme === "dark" ? <Sun size={19} /> : <Moon size={19} />}
-          label={prefs.theme === "dark" ? "Switch to light mode" : "Switch to dark mode"}
-          onClick={prefs.toggleTheme}
-        />
+        <div className="brandbar-actions">
+          <a
+            className="source-link"
+            href={SOURCE_CODE_URL}
+            target="_blank"
+            rel="noopener noreferrer"
+            title="View Vanish's source code on GitHub"
+          >
+            <CodeXml size={17} aria-hidden="true" />
+            Source code
+          </a>
+          <IconButton
+            icon={prefs.theme === "dark" ? <Sun size={19} /> : <Moon size={19} />}
+            label={prefs.theme === "dark" ? "Switch to light mode" : "Switch to dark mode"}
+            onClick={prefs.toggleTheme}
+          />
+        </div>
       </div>
 
       <div className="hero">
@@ -410,6 +425,9 @@ export function Home({ prefs, onCreated, onJoinKey, onResume }: HomeProps) {
                         .then(() => toast("Invite key copied"))
                     }}
                     onForget={() => {
+                      // A forgotten room can't be reopened, so it must stop
+                      // sending this device notifications too.
+                      void unsubscribeSavedRoom(r)
                       vault.forget(r.roomId)
                       toast("Room forgotten")
                       setRooms(vault.list())

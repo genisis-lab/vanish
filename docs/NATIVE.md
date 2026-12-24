@@ -96,8 +96,10 @@ This repo already wires it up:
 
 So after `npm install @capacitor/keyboard` and `npm run cap:sync`, the native
 iOS build has no accessory bar and the keyboard resizes natively. On the web the
-same code is a no-op and the composer is positioned by mirroring
-`window.visualViewport` (see `src/main.tsx`).
+same code is a no-op, and `src/lib/keyboardViewport.ts` sizes the chat to the
+space left above the keyboard while a text field is focused (it can't simply
+mirror `window.visualViewport`, which iOS Safari reports late around the
+keyboard). Add `?kbdebug=1` to the address to see its numbers on screen.
 
 ## 6. Updating the wrapper
 

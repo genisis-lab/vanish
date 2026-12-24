@@ -15,10 +15,16 @@ import type {
   PostMessageRequest,
   PruneRequest,
   PublicRoomState,
+  PushConfigResponse,
   PushSubscribeRequest,
+  PushTestRequest,
+  PushTestResponse,
   PushUnsubscribeRequest,
   ReactRequest,
   ReportMessageRequest,
+  SetPinRequest,
+  SetTimerRequest,
+  SetTimerResponse,
   SetTopicRequest,
   SignUploadRequest,
   SignUploadResponse,
@@ -37,6 +43,13 @@ export class ApiError extends Error {
   }
 }
 
+/** What a request fails with once the room owner has removed this device. */
+export const BANNED_MESSAGE = "The room owner removed you from this room."
+
+export function isBannedError(error: unknown): boolean {
+  return error instanceof ApiError && error.status === 403 && error.message === BANNED_MESSAGE
+}
+
 // Turn raw HTTP failures into something a human wants to read. The server's
 // own message wins when it sent one; these are sensible fallbacks per status.
 export function friendlyError(status: number, message: string): string {
@@ -46,8 +59,14 @@ export function friendlyError(status: number, message: string): string {
     case 413:
       return "That file is too large to send."
     case 410:
+      // An expired invite still lets members read, but not send or join.
+      if (message === "expired") return "This invite has expired, so new messages can\u2019t be sent here."
       return "This room no longer exists."
     case 403:
+      // Keep the reasons a person can act on; anything else is a bad key.
+      if (message === "banned") return BANNED_MESSAGE
+      if (message === "not owner") return "Only the room owner can do that."
+      if (message.startsWith("Only the room owner")) return message
       return "Access denied \u2014 the invite key may be wrong."
     case 0:
       return "Network error \u2014 check your connection and try again."
@@ -157,6 +176,12 @@ export const api = {
   updateInvite(body: UpdateInviteRequest) {
     return post<{ room: PublicRoomState }>("/api/invites/update", body)
   },
+  setPin(body: SetPinRequest) {
+    return post<{ room: PublicRoomState }>("/api/rooms/pin", body)
+  },
+  setTimer(body: SetTimerRequest) {
+    return post<SetTimerResponse>("/api/rooms/timer", body)
+  },
   setTopic(body: SetTopicRequest) {
     return post<{ room: PublicRoomState }>("/api/rooms/topic", body)
   },
@@ -171,6 +196,8 @@ export const api = {
     accessProof: string
     participantId: string
     participantProof: string
+    /** This device has the room on screen; the room then holds back Web Push. */
+    active?: boolean
   }) {
     return post<{ room: PublicRoomState }>("/api/session", body)
   },
@@ -204,14 +231,18 @@ export const api = {
   broadcast(body: BroadcastRequest) {
     return post<{ ok: boolean }>("/api/broadcast", body)
   },
-  pushVapid() {
-    return get<{ publicKey: string }>("/api/push/vapid")
+  pushVapid(roomId?: string) {
+    const query = roomId ? "?room=" + encodeURIComponent(roomId) : ""
+    return get<PushConfigResponse>("/api/push/vapid" + query)
   },
   pushSubscribe(body: PushSubscribeRequest) {
     return post<{ ok: boolean }>("/api/push/subscribe", body)
   },
   pushUnsubscribe(body: PushUnsubscribeRequest) {
     return post<{ ok: boolean }>("/api/push/unsubscribe", body)
+  },
+  pushTest(body: PushTestRequest) {
+    return post<PushTestResponse>("/api/push/test", body)
   },
   signUpload(body: SignUploadRequest, signal?: AbortSignal) {
     return post<SignUploadResponse>("/api/uploads/sign", body, signal)

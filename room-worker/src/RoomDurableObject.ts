@@ -13,7 +13,8 @@
 // All chat content is opaque to this object. It only ever sees ciphertext and
 // operational metadata (ids, timestamps, sizes, verifier hashes).
 
-import { RoomCore, type RoomSnapshot } from "../../shared/roomCore"
+import { RoomCore } from "../../shared/roomCore"
+import { RoomStore, type KvStorage } from "./roomStorage"
 import { fromBase64Url, hashAccessProof } from "../../shared/crypto"
 import type {
   BroadcastRequest,
@@ -30,12 +31,15 @@ import type {
   PostMessageRequest,
   PruneRequest,
   PushSubscribeRequest,
+  PushTestRequest,
   PushUnsubscribeRequest,
   ReactRequest,
   ReportMessageRequest,
   RealtimeFrame,
   ReserveUploadRequest,
   SessionRequest,
+  SetPinRequest,
+  SetTimerRequest,
   SetTopicRequest,
   StoredMessage,
   UpdateInviteRequest,
@@ -43,7 +47,9 @@ import type {
 } from "../../shared/types"
 import {
   clampRoomLifetime,
+  clampTtl,
   inviteExpiryToMs,
+  isNeverExpireTtl,
   isValidObjectKey,
   isValidProof,
   isValidRoomId,
@@ -51,6 +57,8 @@ import {
   MAX_ID_CHARS,
   MAX_MEDIA_BYTES,
   MAX_MESSAGES_PER_ROOM,
+  MAX_REACTION_ENVELOPE_CHARS,
+  MAX_ROOM_STORED_CHARS,
   MAX_PARTICIPANTS_PER_ROOM,
   MAX_PUSH_SUBSCRIPTIONS,
   MAX_ROOM_MEDIA_BYTES,
@@ -62,7 +70,15 @@ import {
   MESSAGE_RATE_WINDOW_MS,
   UPLOAD_TOKEN_TTL_MS,
 } from "../../shared/constants"
-import { sendWebPush, type PushSubscription, type VapidKeys } from "./webpush"
+import {
+  checkVapidKeys,
+  MAX_PUSH_TTL_SECONDS,
+  normalizeVapidSubject,
+  sendWebPush,
+  type PushSubscription,
+  type VapidKeys,
+  type VapidProblem,
+} from "./webpush"
 
 export interface RoomEnv {
   MEDIA: R2Bucket
@@ -87,11 +103,19 @@ export interface ModerationReport {
 interface Session {
   ws: WebSocket
   participantId: string
+  /** Last "attention" report from this socket; absent for clients too old to send one. */
+  attention?: Attention
+}
+
+/** Whether a device has the room on screen (visible and focused), and when it said so. */
+interface Attention {
+  active: boolean
+  at: number
 }
 
 // A stored Web Push registration. The endpoint + keys are opaque routing data
-// for the push service; participantId lets us skip pushing to someone who is
-// already connected over a live socket or has a fresh visible-room heartbeat.
+// for the push service; participantId lets us skip the sender and anyone who
+// has the room on screen right now.
 interface PushRecord {
   sub: PushSubscription
   participantId: string
@@ -107,11 +131,19 @@ interface UploadReservation {
   completed?: boolean
 }
 
-const SNAPSHOT_KEY = "snapshot"
 const PUSH_KEY = "pushSubs"
 const RATE_KEY = "rateWindows"
 const UPLOAD_RESERVATIONS_KEY = "uploadReservations"
-const PUSH_FOREGROUND_SUPPRESS_MS = 30_000
+// A device that says it has the room on screen gets no push for this long after
+// it last said so. Open clients repeat it every 20 s and take it back the moment
+// they are hidden, so a socket that silently died (a locked phone often keeps
+// one looking open) stops holding pushes back within this window.
+export const ATTENTION_LEASE_MS = 45_000
+// Longest wait a test notification may ask for before it is sent.
+const MAX_PUSH_TEST_DELAY_MS = 10_000
+// Contact URI sent to push services when the VAPID_SUBJECT secret is unset.
+// Deployments should set VAPID_SUBJECT to their own mailto: or https: contact.
+const DEFAULT_VAPID_SUBJECT = "https://github.com/genisis-lab/vanish"
 // Signalling frames (typing/seen) are cheap, so they get a more generous rate
 // limit than message sends — but they are still bounded to stop floods.
 const SIGNAL_RATE_LIMIT = MESSAGE_RATE_LIMIT * 4
@@ -128,6 +160,7 @@ export class RoomDurableObject {
   private state: DurableObjectState
   private env: RoomEnv
   private core: RoomCore
+  private store: RoomStore
   private sessions = new Set<Session>()
   // Short-lived signalling frames (typing/seen) buffered so clients on the
   // polling fallback can receive them via the list response. In-memory only.
@@ -138,28 +171,55 @@ export class RoomDurableObject {
   // Lazily-loaded Web Push registrations, keyed by endpoint. Persisted so they
   // survive hibernation; null until first read.
   private pushSubs: Map<string, PushRecord> | null = null
+  // Attention reported over HTTP by clients on the polling fallback. In memory
+  // only: polling keeps the object awake, and losing it just means a push.
+  private httpAttention = new Map<string, Attention>()
+  // VAPID keys checked once per instance (the secrets can't change under it).
+  private vapidState: Promise<{ vapid: VapidKeys | null; problem: VapidProblem | null }> | null =
+    null
   private loaded = false
+  // Participants counted as present at the last presence broadcast, so the next
+  // one can name who dropped out. In-memory only: after hibernation the first
+  // broadcast just re-seeds it (clients fall back to a generic leave notice).
+  private lastActive: Set<string> | null = null
 
   constructor(state: DurableObjectState, env: RoomEnv) {
     this.state = state
     this.env = env
     this.core = new RoomCore()
+    this.store = new RoomStore(this.state.storage as unknown as KvStorage)
     this.state.blockConcurrencyWhile(async () => {
       const [snap, rate, reservations] = await Promise.all([
-        this.state.storage.get<RoomSnapshot>(SNAPSHOT_KEY),
+        this.store.load(),
         this.state.storage.get<Record<string, number[]>>(RATE_KEY),
         this.state.storage.get<Record<string, UploadReservation>>(UPLOAD_RESERVATIONS_KEY),
       ])
       if (snap) this.core = new RoomCore(snap)
       this.rate = new Map(Object.entries(rate ?? {}))
       this.uploadReservations = new Map(Object.entries(reservations ?? {}))
+      // Cloudflare retains accepted sockets while this object hibernates.
+      for (const ws of this.state.getWebSockets()) {
+        const attachment = ws.deserializeAttachment() as {
+          participantId?: unknown
+          attention?: unknown
+        } | null
+        if (typeof attachment?.participantId === "string") {
+          this.sessions.add({
+            ws,
+            participantId: attachment.participantId,
+            attention: readAttention(attachment.attention),
+          })
+        } else {
+          ws.close(1011, "Missing session")
+        }
+      }
       this.loaded = true
       await this.scheduleSweep()
     })
   }
 
   private async persist(): Promise<void> {
-    await this.state.storage.put(SNAPSHOT_KEY, this.core.toSnapshot())
+    await this.store.save(this.core.toSnapshot())
   }
 
   private async ensureLoaded(): Promise<void> {
@@ -202,6 +262,10 @@ export class RoomDurableObject {
           return this.opSession(body as unknown as SessionRequest)
         case "update":
           return this.opUpdate(body as unknown as UpdateInviteRequest)
+        case "set-timer":
+          return this.opSetTimer(body as unknown as SetTimerRequest)
+        case "set-pin":
+          return this.opSetPin(body as unknown as SetPinRequest)
         case "set-topic":
           return this.opSetTopic(body as unknown as SetTopicRequest)
         case "owner-action":
@@ -236,6 +300,10 @@ export class RoomDurableObject {
           return this.opPushSubscribe(body as unknown as PushSubscribeRequest)
         case "push-unsubscribe":
           return this.opPushUnsubscribe(body as unknown as PushUnsubscribeRequest)
+        case "push-test":
+          return this.opPushTest(body as unknown as PushTestRequest)
+        case "push-config":
+          return this.opPushConfig()
         case "delete":
           return this.opDelete(body as { accessProof: string; ownerProof?: string })
         default:
@@ -476,8 +544,9 @@ export class RoomDurableObject {
     if (!(await this.registerParticipantProof(req))) {
       return json({ error: "bad participant proof" }, 403)
     }
+    this.noteHttpAttention(req.participantId, req.active, now)
     await this.persist()
-    this.broadcast({ t: "presence", participantCount: this.core.participantCount(now) })
+    this.broadcast(this.presenceFrame(now))
     return json({ room: this.core.publicState(now) })
   }
 
@@ -494,6 +563,9 @@ export class RoomDurableObject {
     if (req.burnAfterRead !== undefined && typeof req.burnAfterRead !== "boolean") {
       return json({ error: "bad room policy" }, 400)
     }
+    if (req.lockTimer !== undefined && typeof req.lockTimer !== "boolean") {
+      return json({ error: "bad room policy" }, 400)
+    }
     let destroyAt: number | null | undefined
     if (req.roomLifetimeMs !== undefined) {
       const lifetime = clampRoomLifetime(req.roomLifetimeMs)
@@ -505,11 +577,123 @@ export class RoomDurableObject {
       ttlMs: req.ttlMs,
       burnAfterRead: req.burnAfterRead,
       destroyAt,
+      timerLocked: req.lockTimer,
     })
     if (!room) return json({ error: "not found" }, 404)
     await this.persist()
     await this.scheduleSweep()
-    return json({ room: this.core.publicState(now) })
+    // Tell connected members so their timer and countdowns update live.
+    const state = this.core.publicState(now)
+    if (state) this.broadcast({ t: "room-updated", room: state })
+    return json({ room: state })
+  }
+
+  // Any member (not only the owner) can change the room's disappearing-message
+  // timer, like the chat-wide timer in other messengers. Connected members get
+  // the new room state at once, plus an optional encrypted system notice so the
+  // change shows in the conversation. The notice never triggers Web Push.
+  private async opSetTimer(req: SetTimerRequest): Promise<Response> {
+    if (!(await this.verifyProof(req.accessProof))) return json({ error: "forbidden" }, 403)
+    if (!this.validId(req.participantId)) return json({ error: "bad participant" }, 400)
+    if (!(await this.verifyParticipantProof(req))) {
+      return json({ error: "bad participant proof" }, 403)
+    }
+    if (this.core.isBanned(req.participantId)) return json({ error: "banned" }, 403)
+    const now = Date.now()
+    if (this.core.isInviteExpired(now)) return json({ error: "expired" }, 410)
+    if (typeof req.ttlMs !== "number" || !Number.isFinite(req.ttlMs)) {
+      return json({ error: "bad ttl" }, 400)
+    }
+    const notice = req.notice
+    if (notice !== undefined) {
+      if (
+        !notice ||
+        !this.validId(notice.id) ||
+        typeof notice.envelope !== "string" ||
+        !notice.envelope
+      ) {
+        return json({ error: "bad notice" }, 400)
+      }
+      if (notice.envelope.length > MAX_ENVELOPE_CHARS) return json({ error: "too large" }, 413)
+    }
+    const room = this.core.getRoom()
+    if (!room || room.deletedAt !== null) return json({ error: "not found" }, 404)
+    if (room.timerLocked && !(await this.verifyOwnerProof(req.ownerProof))) {
+      return json({ error: "Only the room owner can change the timer" }, 403)
+    }
+    if (
+      req.keepIds !== undefined &&
+      (!Array.isArray(req.keepIds) ||
+        req.keepIds.length > MAX_MESSAGES_PER_ROOM ||
+        !req.keepIds.every((id) => this.validId(id)))
+    ) {
+      return json({ error: "bad keepIds" }, 400)
+    }
+    const ttlMs = clampTtl(req.ttlMs, room.defaultTtlMs)
+    // Keeping existing messages only makes sense with "never".
+    const keepIds = isNeverExpireTtl(ttlMs) ? (req.keepIds ?? []) : []
+    const keep = keepIds.length > 0 && this.core.canKeepAny(keepIds)
+    // Picking the current value changes nothing, so it posts no notice either
+    // (unless the chat is already "never" and they now ask to keep the rest).
+    if (ttlMs === room.defaultTtlMs && !keep) return json({ room: this.core.publicState(now) })
+    if (notice && this.core.hasMessage(notice.id)) {
+      return json({ error: "message already exists" }, 409)
+    }
+    if (!(await this.allowRate(req.participantId, now))) {
+      return json({ error: "rate limited" }, 429)
+    }
+    this.core.updateRoom({ ttlMs })
+    const keptIds = keep ? this.core.keepMessages(keepIds, now) : []
+    const message = notice
+      ? this.core.addMessage(
+          {
+            id: notice.id,
+            participantId: req.participantId,
+            envelope: notice.envelope,
+            kind: "system",
+            ttlMs,
+            burn: false,
+          },
+          now,
+        )
+      : undefined
+    await this.persist()
+    const state = this.core.publicState(now)
+    if (state) this.broadcast({ t: "room-updated", room: state })
+    if (keptIds.length) {
+      const kept: RealtimeFrame = { t: "kept", messageIds: keptIds }
+      this.broadcast(kept)
+      // Polling clients don't re-fetch messages they already have, so hand
+      // them the change through the signal buffer like typing/seen frames.
+      this.recordSignal(kept)
+    }
+    if (message) {
+      this.broadcast({ t: "message", message })
+      await this.enforceMessageCap(now)
+      await this.persist()
+    }
+    await this.scheduleSweep()
+    return json({ room: state, message, keptIds })
+  }
+
+  // Owner-gated: pin a message or clear the pin. The envelope (message id and a
+  // short preview) is encrypted on the device; the server only stores and
+  // rebroadcasts it.
+  private async opSetPin(req: SetPinRequest): Promise<Response> {
+    if (!(await this.verifyProof(req.accessProof))) return json({ error: "forbidden" }, 403)
+    if (!(await this.verifyOwnerProof(req.ownerProof))) return json({ error: "not owner" }, 403)
+    const now = Date.now()
+    const envelope = req.pinEnvelope ?? null
+    if (envelope !== null && (typeof envelope !== "string" || !envelope)) {
+      return json({ error: "bad pin" }, 400)
+    }
+    if (envelope && envelope.length > MAX_ENVELOPE_CHARS) return json({ error: "too large" }, 413)
+    const room = this.core.setPin(envelope)
+    if (!room) return json({ error: "not found" }, 404)
+    await this.persist()
+    const state = this.core.publicState(now)
+    if (state) this.broadcast({ t: "room-updated", room: state })
+    return json({ room: state })
   }
 
   // Owner-gated: set or clear the opaque encrypted room topic, then notify peers.
@@ -558,7 +742,7 @@ export class RoomDurableObject {
             this.sessions.delete(s)
           }
         }
-        this.broadcast({ t: "presence", participantCount: this.core.participantCount(now) })
+        this.broadcast(this.presenceFrame(now))
         const state = this.core.publicState(now)
         if (state) this.broadcast({ t: "room-updated", room: state })
         return json({ room: state })
@@ -624,6 +808,9 @@ export class RoomDurableObject {
     if (req.message.burn !== undefined && typeof req.message.burn !== "boolean") {
       return json({ error: "bad burn setting" }, 400)
     }
+    if (req.message.quiet !== undefined && typeof req.message.quiet !== "boolean") {
+      return json({ error: "bad message" }, 400)
+    }
     const room = this.core.getRoom()
     if (!room) return json({ error: "not found" }, 404)
     if (!this.validMediaRefs(req.message.media, room.roomId)) {
@@ -665,29 +852,49 @@ export class RoomDurableObject {
       },
       now,
     )
+    // Save before anyone sees it. Peers used to get the message first, so a
+    // failed save left them showing a message the room never stored. With one
+    // storage key per message the save is a single small write.
+    try {
+      await this.persist()
+    } catch (err) {
+      // Forget it in memory too, so the sender's retry (same id) is accepted
+      // instead of bouncing off "message already exists". Its media stays
+      // reserved and in R2 for that retry.
+      this.core.forgetMessage(message.id)
+      throw err
+    }
     if (req.message.media?.length) {
       for (const ref of req.message.media) this.uploadReservations.delete(ref.objectKey)
       await this.saveUploadReservations()
     }
-    // Deliver to connected peers immediately, before the storage round-trips
-    // (persist + alarm scheduling), so realtime delivery feels instant.
-    // Durability follows right after; a crash in the gap at worst drops a
-    // single just-sent message, which the sender can resend.
     this.broadcast({ t: "message", message })
     // Wake background/closed devices via Web Push. Fire-and-forget so it never
-    // blocks the send; only real content triggers it.
-    this.state.waitUntil(this.sendPushNotifications(message))
-    // Rolling per-room cap: prune the oldest messages beyond the ceiling.
-    const all = this.core.list(now)
-    if (all.length > MAX_MESSAGES_PER_ROOM) {
-      const overflow = all.slice(0, all.length - MAX_MESSAGES_PER_ROOM).map((m) => m.id)
-      const pr = this.core.prune(overflow)
-      if (pr.orphanObjectKeys.length) await this.deleteObjects(pr.orphanObjectKeys)
-      if (pr.removedIds.length) this.broadcast({ t: "prune", messageIds: pr.removedIds })
-    }
+    // blocks the send. Decoys ask for no push: nobody would see them.
+    if (!req.message.quiet) this.state.waitUntil(this.sendPushNotifications(message))
+    await this.enforceMessageCap(now)
     await this.persist()
     await this.scheduleSweep()
     return json({ message })
+  }
+
+  // Rolling per-room cap: prune the oldest messages beyond the ceiling.
+  /** Would growing stored ciphertext by `growth` chars exceed the room budget? */
+  private wouldOverflow(growth: number | null): boolean {
+    return growth !== null && growth > 0 && this.core.storedTotal() + growth > MAX_ROOM_STORED_CHARS
+  }
+
+  private async enforceMessageCap(now: number): Promise<void> {
+    // Expired messages first, so they don't count against the caps. Their R2
+    // bytes are freed here too (list() used to sweep them silently).
+    const swept = this.core.sweep(now)
+    if (swept.orphanObjectKeys.length) await this.deleteObjects(swept.orphanObjectKeys)
+    if (swept.removedIds.length) this.broadcast({ t: "prune", messageIds: swept.removedIds })
+    const overflow = this.core.overflowIds(MAX_MESSAGES_PER_ROOM, MAX_ROOM_STORED_CHARS)
+    if (!overflow.length) return
+    const pr = this.core.prune(overflow)
+    if (pr.orphanObjectKeys.length) await this.deleteObjects(pr.orphanObjectKeys)
+    if (pr.removedIds.length) this.broadcast({ t: "prune", messageIds: pr.removedIds })
   }
 
   // Replace the caller's own message envelope (edit-your-own). The plaintext is
@@ -711,13 +918,19 @@ export class RoomDurableObject {
     if (!(await this.allowRate(req.participantId, now))) {
       return json({ error: "rate limited" }, 429)
     }
+    // Sends prune the oldest messages to stay under the room's storage budget,
+    // but an edit shouldn't silently delete history, so one that would push
+    // the room over is refused instead.
+    if (this.wouldOverflow(this.core.storedGrowth(req.messageId, req.envelope.length))) {
+      return json({ error: "room storage full" }, 413)
+    }
     const message = this.core.editMessage(
       { messageId: req.messageId, participantId: req.participantId, envelope: req.envelope },
       now,
     )
     if (!message) return json({ error: "not found" }, 404)
-    this.broadcast({ t: "edit", message })
     await this.persist()
+    this.broadcast({ t: "edit", message })
     return json({ message })
   }
 
@@ -797,11 +1010,17 @@ export class RoomDurableObject {
       return json({ error: "banned" }, 403)
     }
     const now = Date.now()
+    this.noteHttpAttention(req.participantId, req.active, now)
     const swept = this.core.sweep(now)
     if (swept.orphanObjectKeys.length) await this.deleteObjects(swept.orphanObjectKeys)
     let messages = this.core.list(now)
     const currentMessageIds = messages.map((message) => message.id)
-    if (typeof req.since === "number") messages = messages.filter((m) => m.createdAt > req.since!)
+    // Polling clients pass the newest server time they've seen; send them new
+    // messages and ones changed since (edits, reactions, deletes, kept).
+    if (typeof req.since === "number") {
+      const since = req.since
+      messages = messages.filter((m) => m.createdAt > since || (m.updatedAt ?? 0) > since)
+    }
 
     const signalsSince = typeof req.signalsSince === "number" ? req.signalsSince : now
     const signals = this.recentSignals.filter((s) => s.at > signalsSince).map((s) => s.frame)
@@ -910,7 +1129,7 @@ export class RoomDurableObject {
     }
     if (this.core.isBanned(req.participantId)) return json({ error: "banned" }, 403)
     if (req.envelope != null) {
-      if (typeof req.envelope !== "string" || req.envelope.length > MAX_ENVELOPE_CHARS) {
+      if (typeof req.envelope !== "string" || req.envelope.length > MAX_REACTION_ENVELOPE_CHARS) {
         return json({ error: "bad envelope" }, 400)
       }
     }
@@ -922,6 +1141,14 @@ export class RoomDurableObject {
     if (!reactionCapacity && req.envelope !== null) {
       return json({ error: "too many reactions" }, 413)
     }
+    // Like edits, a reaction that would push the room over its storage budget
+    // is refused rather than pruning history to make room for it.
+    if (
+      req.envelope != null &&
+      this.wouldOverflow(this.core.storedGrowth(req.messageId, req.envelope.length, req.reactionId))
+    ) {
+      return json({ error: "room storage full" }, 413)
+    }
     const m = this.core.setReaction({
       messageId: req.messageId,
       reactionId: req.reactionId,
@@ -929,7 +1156,7 @@ export class RoomDurableObject {
       envelope: req.envelope,
     })
     if (!m) return json({ error: "not found" }, 404)
-    // Broadcast first for snappy delivery; persist the updated state after.
+    await this.persist()
     this.broadcast({
       t: "react",
       messageId: req.messageId,
@@ -937,7 +1164,6 @@ export class RoomDurableObject {
       participantId: req.participantId,
       envelope: req.envelope,
     })
-    await this.persist()
     return json({ ok: true })
   }
 
@@ -1073,11 +1299,33 @@ export class RoomDurableObject {
     await this.state.storage.put(PUSH_KEY, Object.fromEntries(this.pushSubs))
   }
 
-  private vapid(): VapidKeys | null {
-    const publicKey = this.env.VAPID_PUBLIC_KEY
-    const privateKey = this.env.VAPID_PRIVATE_KEY
-    if (!publicKey || !privateKey) return null
-    return { publicKey, privateKey, subject: this.env.VAPID_SUBJECT || "mailto:admin@vanish.app" }
+  // The keys pushes are signed with, or null (with the reason) when push is off
+  // or misconfigured. Secrets pasted with a trailing newline are tidied here:
+  // the public key also goes into a header, where a newline breaks the request.
+  private vapidConfig(): Promise<{ vapid: VapidKeys | null; problem: VapidProblem | null }> {
+    this.vapidState ??= (async () => {
+      const publicKey = this.env.VAPID_PUBLIC_KEY?.trim()
+      const privateKey = this.env.VAPID_PRIVATE_KEY?.trim()
+      const problem = await checkVapidKeys(publicKey, privateKey)
+      if (problem || !publicKey || !privateKey) {
+        if (problem !== "missing") {
+          console.error(JSON.stringify({ event: "push.vapid_invalid", problem }))
+        }
+        return { vapid: null, problem: problem ?? "missing" }
+      }
+      const subject = normalizeVapidSubject(this.env.VAPID_SUBJECT, DEFAULT_VAPID_SUBJECT)
+      return { vapid: { publicKey, privateKey, subject }, problem: null }
+    })()
+    return this.vapidState
+  }
+
+  // The public key clients must subscribe with: always the one this worker
+  // signs with, so the Pages copy of the key can never drift out of step.
+  private async opPushConfig(): Promise<Response> {
+    const { vapid, problem } = await this.vapidConfig()
+    return json(
+      vapid ? { publicKey: vapid.publicKey, ready: true } : { publicKey: "", ready: false, problem },
+    )
   }
 
   private async opPushSubscribe(req: PushSubscribeRequest): Promise<Response> {
@@ -1112,7 +1360,11 @@ export class RoomDurableObject {
       }
       if (oldestKey) subs.delete(oldestKey)
     }
-    subs.set(s.endpoint, { sub: s, participantId: req.participantId, at: Date.now() })
+    const sub: PushSubscription = {
+      endpoint: s.endpoint,
+      keys: { p256dh: s.keys.p256dh, auth: s.keys.auth },
+    }
+    subs.set(s.endpoint, { sub, participantId: req.participantId, at: Date.now() })
     await this.savePushSubs()
     return json({ ok: true })
   }
@@ -1130,38 +1382,128 @@ export class RoomDurableObject {
     return json({ ok: true })
   }
 
-  // Best-effort background fan-out. Skips the sender, anyone currently
-  // connected over a live socket (they already got the realtime frame), and
-  // anyone with a fresh room heartbeat (mobile/polling fallback while visible).
-  // Payloads carry no message content — the server can't read it anyway.
+  // Send one test notification to the caller's own registration and report
+  // what the push service said, so a person can check the whole path from
+  // their phone. The optional delay gives them time to put the app away.
+  private async opPushTest(req: PushTestRequest): Promise<Response> {
+    if (!(await this.verifyProof(req.accessProof))) return json({ error: "forbidden" }, 403)
+    if (!this.validId(req.participantId)) return json({ error: "bad participant" }, 400)
+    if (!(await this.verifyParticipantProof(req))) {
+      return json({ error: "bad participant proof" }, 403)
+    }
+    if (this.core.isBanned(req.participantId)) return json({ error: "banned" }, 403)
+    const room = this.core.getRoom()
+    if (!room) return json({ error: "not found" }, 404)
+    if (!this.validOptionalNumber(req.delayMs)) return json({ error: "bad delay" }, 400)
+    const { vapid, problem } = await this.vapidConfig()
+    if (!vapid) return json({ error: "push not configured", problem }, 503)
+    const subs = await this.getPushSubs()
+    const rec = typeof req.endpoint === "string" ? subs.get(req.endpoint) : undefined
+    if (!rec || rec.participantId !== req.participantId) {
+      return json({ error: "not registered" }, 404)
+    }
+    if (!(await this.allowRate(`push-test:${req.participantId}`, Date.now(), 3))) {
+      return json({ error: "rate limited" }, 429)
+    }
+    const delay = Math.max(0, Math.min(MAX_PUSH_TEST_DELAY_MS, Math.floor(req.delayMs ?? 0)))
+    if (delay) await new Promise((resolve) => setTimeout(resolve, delay))
+    const payload = JSON.stringify({ t: "test", room: room.roomId })
+    const status = await this.deliverPush(rec, payload, 60)
+    if (status === 404 || status === 410) {
+      subs.delete(rec.sub.endpoint)
+      await this.savePushSubs()
+    }
+    return json({ status })
+  }
+
+  // Would a push to this participant be redundant? True while one of their
+  // devices has the room on screen: a socket or poll that said so within the
+  // lease. Sockets from clients too old to report attention (connected without
+  // attn=1) keep the old rule, an open socket counts as watching, until those
+  // clients update.
+  private isAttentive(participantId: string, now: number): boolean {
+    let unreported = false
+    for (const s of this.sessions) {
+      if (s.participantId !== participantId) continue
+      if (!s.attention) {
+        unreported = true
+        continue
+      }
+      if (s.attention.active && now - s.attention.at <= ATTENTION_LEASE_MS) return true
+    }
+    const polled = this.httpAttention.get(participantId)
+    if (polled?.active && now - polled.at <= ATTENTION_LEASE_MS) return true
+    return unreported
+  }
+
+  private noteHttpAttention(participantId: string, active: unknown, now: number): void {
+    if (typeof active !== "boolean") return
+    this.httpAttention.set(participantId, { active, at: now })
+  }
+
+  // Best-effort background fan-out to everyone but the sender and the devices
+  // that have the room on screen. A device that is merely connected (a phone
+  // in a pocket often keeps its socket) still gets the push. Payloads carry no
+  // message content — the server can't read it anyway — only the room and the
+  // message id, which lets the device avoid alerting twice for one message.
   private async sendPushNotifications(message: StoredMessage): Promise<void> {
-    const vapid = this.vapid()
+    if (message.kind === "system") return
+    const { vapid } = await this.vapidConfig()
     if (!vapid) return
     const subs = await this.getPushSubs()
     if (subs.size === 0) return
-    const now = Date.now()
-    const connected = new Set<string>()
-    for (const s of this.sessions) connected.add(s.participantId)
     const room = this.core.getRoom()
-    const payload = JSON.stringify({ t: "msg", room: room?.roomId })
+    if (!room) return
+    const now = Date.now()
+    const ttl = pushTtlSeconds(message.expiresAt, now)
+    if (ttl === null) return
+    const payload = JSON.stringify({ t: "msg", room: room.roomId, id: message.id })
+    const targets = Array.from(subs.values()).filter(
+      (rec) =>
+        rec.participantId !== message.participantId &&
+        !this.core.isBanned(rec.participantId) &&
+        !this.isAttentive(rec.participantId, now),
+    )
     const dead: string[] = []
     await Promise.all(
-      Array.from(subs.values()).map(async (rec) => {
-        if (rec.participantId === message.participantId) return
-        if (connected.has(rec.participantId)) return
-        const lastSeen = this.core.participantLastSeen(rec.participantId)
-        if (typeof lastSeen === "number" && now - lastSeen <= PUSH_FOREGROUND_SUPPRESS_MS) return
-        try {
-          const status = await sendWebPush(rec.sub, payload, vapid)
-          if (status === 404 || status === 410) dead.push(rec.sub.endpoint)
-        } catch {
-          /* best effort */
-        }
+      targets.map(async (rec) => {
+        const status = await this.deliverPush(rec, payload, ttl)
+        if (status === 404 || status === 410) dead.push(rec.sub.endpoint)
       }),
     )
     if (dead.length) {
       for (const ep of dead) subs.delete(ep)
       await this.savePushSubs()
+    }
+  }
+
+  // One push, with failures logged by push service and status only: the
+  // endpoint itself is a capability for that device and stays out of logs.
+  private async deliverPush(rec: PushRecord, payload: string, ttlSeconds: number): Promise<number> {
+    const { vapid } = await this.vapidConfig()
+    if (!vapid) return 0
+    let service = "unknown"
+    try {
+      service = new URL(rec.sub.endpoint).hostname
+    } catch {
+      /* validated on subscribe */
+    }
+    try {
+      const result = await sendWebPush(rec.sub, payload, vapid, { ttlSeconds })
+      if (result.status < 200 || result.status >= 300) {
+        console.warn(
+          JSON.stringify({
+            event: "push.rejected",
+            service,
+            status: result.status,
+            reason: result.reason,
+          }),
+        )
+      }
+      return result.status
+    } catch (err) {
+      console.warn(JSON.stringify({ event: "push.failed", service, error: String(err) }))
+      return 0
     }
   }
 
@@ -1217,35 +1559,68 @@ export class RoomDurableObject {
       return new Response("too many participant connections", { status: 429 })
     }
 
+    // Clients that report attention say so when connecting (attn=1), and their
+    // socket counts as away until the first report, which follows at once.
+    // Otherwise a socket the client never got to use (a handshake that failed
+    // halfway) would hold back this device's pushes for as long as it stays
+    // open. Older clients never report: their open socket counts as watching.
+    const attention: Attention | undefined =
+      url.searchParams.get("attn") === "1" ? { active: false, at: now } : undefined
     const pair = new WebSocketPair()
     const client = pair[0]
     const server = pair[1]
-    server.accept()
-    const session: Session = { ws: server, participantId }
+    server.serializeAttachment(attention ? { participantId, attention } : { participantId })
+    this.state.acceptWebSocket(server)
+    const session: Session = { ws: server, participantId, attention }
     this.sessions.add(session)
     this.core.touchParticipant(participantId, now)
-
-    server.addEventListener("message", (event: MessageEvent) => {
-      this.state.waitUntil(this.onClientFrame(session, event.data))
-    })
-    const drop = () => {
-      this.sessions.delete(session)
-      this.broadcast({ t: "presence", participantCount: this.core.participantCount(Date.now()) })
-    }
-    server.addEventListener("close", drop)
-    server.addEventListener("error", drop)
 
     this.send(session, {
       t: "hello",
       serverTime: now,
       participantCount: this.core.participantCount(now),
     })
-    this.broadcast({ t: "presence", participantCount: this.core.participantCount(now) })
+    this.broadcast(this.presenceFrame(now))
 
     // Echo the negotiated subprotocol NAME only (never the proof tokens) so the
     // browser completes the handshake. Legacy query-param clients get no header.
     const wsHeaders = usedSubprotocol ? { "Sec-WebSocket-Protocol": "vanish.v1" } : undefined
     return new Response(null, { status: 101, webSocket: client, headers: wsHeaders })
+  }
+
+  async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
+    await this.ensureLoaded()
+    if (await this.enforceLifetime(Date.now())) return
+    const session = [...this.sessions].find((candidate) => candidate.ws === ws)
+    if (session) await this.onClientFrame(session, message)
+  }
+
+  webSocketClose(ws: WebSocket, code: number): void {
+    this.dropSocket(ws)
+    ws.close([1005, 1006, 1015].includes(code) ? 1000 : code)
+  }
+
+  webSocketError(ws: WebSocket): void {
+    this.dropSocket(ws)
+    ws.close(1011, "Connection error")
+  }
+
+  private dropSocket(ws: WebSocket): void {
+    for (const session of this.sessions) {
+      if (session.ws === ws) this.sessions.delete(session)
+    }
+    this.broadcast(this.presenceFrame(Date.now()))
+  }
+
+  private presenceFrame(now: number): RealtimeFrame {
+    const active = this.core.activeParticipantIds(now)
+    const left = this.lastActive
+      ? [...this.lastActive].filter((id) => !active.has(id) && !this.core.isBanned(id))
+      : []
+    this.lastActive = active
+    return left.length
+      ? { t: "presence", participantCount: active.size, left }
+      : { t: "presence", participantCount: active.size }
   }
 
   // Client frames are opaque signalling (typing/presence/seen). Content stays
@@ -1264,6 +1639,21 @@ export class RoomDurableObject {
     if (this.core.isBanned(session.participantId)) return
     const now = Date.now()
     this.core.touchParticipant(session.participantId, now)
+    if (frame.t === "attention") {
+      // Never relayed. Kept on the socket's attachment so it survives
+      // hibernation, which happens between the client's 20 s reminders.
+      if (typeof frame.active !== "boolean") return
+      session.attention = { active: frame.active, at: now }
+      try {
+        session.ws.serializeAttachment({
+          participantId: session.participantId,
+          attention: session.attention,
+        })
+      } catch {
+        /* the socket is closing; its attention no longer matters */
+      }
+      return
+    }
     if (frame.t === "signal") {
       if (!frame.event || typeof frame.event.type !== "string") return
       if (!(await this.allowRate(`sig:${session.participantId}`, now, SIGNAL_RATE_LIMIT))) return
@@ -1416,4 +1806,23 @@ function json(body: unknown, status = 200): Response {
     status,
     headers: { "content-type": "application/json", "cache-control": "no-store" },
   })
+}
+
+// An attention report restored from a socket attachment after hibernation.
+function readAttention(value: unknown): Attention | undefined {
+  const a = value as Partial<Attention> | null | undefined
+  return a && typeof a.active === "boolean" && typeof a.at === "number"
+    ? { active: a.active, at: a.at }
+    : undefined
+}
+
+/**
+ * How long a push service may hold the ping for an offline device: until the
+ * message itself disappears (a notification for a message that is already gone
+ * only confuses), and at most a day. Null when it has already expired.
+ */
+export function pushTtlSeconds(expiresAt: number | null, now: number): number | null {
+  if (expiresAt === null) return MAX_PUSH_TTL_SECONDS
+  const left = Math.floor((expiresAt - now) / 1000)
+  return left > 0 ? Math.min(MAX_PUSH_TTL_SECONDS, left) : null
 }

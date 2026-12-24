@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   ArrowDown,
   Ban,
   Bell,
   BellOff,
+  BellRing,
   BookmarkPlus,
   CheckSquare,
   ChevronDown,
@@ -12,6 +13,7 @@ import {
   Download,
   Eye,
   EyeOff,
+  Flag,
   Flame,
   Ghost,
   Maximize2,
@@ -19,42 +21,155 @@ import {
   Moon,
   MoreVertical,
   Pencil,
+  Pin,
+  PinOff,
   QrCode,
   Search,
   Share2,
   ShieldCheck,
   Sun,
+  Timer,
   Tag,
   Trash2,
   Type,
   Users,
   Volume2,
   VolumeX,
+  AtSign,
+  ExternalLink,
+  Copy,
   X,
   Zap,
+  Infinity as InfinityIcon,
 } from "lucide-react"
 import type { RoomSession } from "../lib/session"
 import type { Prefs } from "../lib/usePrefs"
-import { useRoom } from "../lib/useRoom"
+import { useRoom, type SendOpts } from "../lib/useRoom"
 import type { DecryptedMessage, ReplyRef } from "../lib/messages"
 import type { AbuseReportCategory } from "@shared/types"
 import type { MediaManifestItem } from "../lib/media"
 import { revokeAllObjectUrls } from "../lib/media"
-import { formatCountdown } from "../lib/format"
+import { dayKey, formatDay } from "../lib/format"
+import { useCountdown } from "../lib/useCountdown"
+import { formatTtlShort, isNeverExpireTtl, MAX_MESSAGES_PER_ROOM } from "@shared/constants"
 import { vault } from "../lib/vault"
-import { enableNotifications, notificationsEnabled, setNotificationsEnabled } from "../lib/notify"
-import { subscribePush, unsubscribePush } from "../lib/push"
-import { IconButton, Sheet, useToast } from "./ui"
-import { MessageItem } from "./MessageItem"
+import { refreshKeyboardViewport, VIEWPORT_EVENT } from "../lib/keyboardViewport"
+import {
+  enableNotifications,
+  notificationPermission,
+  notificationsEnabled,
+  notificationSupport,
+  notificationsTurnedOff,
+  setNotificationsEnabled,
+} from "../lib/notify"
+import {
+  dropPushSubscription,
+  roomAuth,
+  sendTestPush,
+  subscribePush,
+  syncSavedRooms,
+  unsubscribePush,
+  type PushResult,
+  type TestPushResult,
+} from "../lib/push"
+import { ConfirmSheet, IconButton, PromptSheet, Sheet, useToast } from "./ui"
+import { canEditMessage, copyableText, MessageItem } from "./MessageItem"
 import { Composer } from "./Composer"
 import { InvitePanel } from "./InvitePanel"
 import { SafetyPanel } from "./SafetyPanel"
 import { SecurityTransparency } from "./SecurityTransparency"
 import { ReadOnceViewer } from "./ReadOnceViewer"
 import { MediaViewer } from "./MediaViewer"
+import { mentionNames, mentionsName, plainText } from "../lib/richText"
+
+type AlertMode = "all" | "mentions" | "none"
+const ALERT_LABEL: Record<AlertMode, string> = {
+  all: "All messages",
+  mentions: "Only @mentions",
+  none: "Muted",
+}
 
 type Panel =
   "settings" | "invite" | "invite-qr" | "safety" | "security" | "actions" | "members" | null
+
+// The "turn on notifications" banner, once dismissed, stays away on this device.
+const NOTIFY_BANNER_KEY = "vanish.notify-banner.dismissed.v1"
+
+function notifyBannerDismissed(): boolean {
+  try {
+    return localStorage.getItem(NOTIFY_BANNER_KEY) === "1"
+  } catch {
+    return false
+  }
+}
+
+/** What turning notifications on achieved, in words. */
+function enabledMessage(push: PushResult | "muted"): string {
+  switch (push) {
+    case "subscribed":
+      return "Notifications on. You\u2019ll be notified even when Vanish is closed."
+    case "muted":
+      return "Notifications on. This room is muted on this device, so it stays quiet."
+    case "server-off":
+      return "Notifications on while Vanish is open. This server isn\u2019t set up to send them when it\u2019s closed."
+    case "unsupported":
+      return "Notifications on while Vanish is open. This browser can\u2019t get them when it\u2019s closed."
+    default:
+      return "Notifications on, but this device couldn\u2019t sign up for background alerts. Try again later."
+  }
+}
+
+const BLOCKED_MESSAGE =
+  "Notifications are blocked for Vanish. On iPhone, allow them in Settings \u2192 Notifications \u2192 Vanish; elsewhere, in the site settings."
+
+const INSTALL_MESSAGE =
+  "On iPhone and iPad, add Vanish to your Home Screen (Share \u2192 Add to Home Screen) and open it from there to get notifications."
+
+function testResultMessage(result: TestPushResult): string {
+  if (result.ok) {
+    return "Test sent. If nothing showed up, check this device\u2019s notification settings for Vanish."
+  }
+  switch (result.reason) {
+    case "server-off":
+      return "This server can\u2019t send notifications yet: its push keys aren\u2019t set up."
+    case "rejected":
+      return `The push service refused the test (${result.status}). The server\u2019s push keys may not match.`
+    case "busy":
+      return "That\u2019s a lot of tests. Wait a few seconds and try again."
+    case "permission":
+      return "Allow notifications first."
+    case "needs-install":
+      return INSTALL_MESSAGE
+    case "unsupported":
+      return "This browser can\u2019t get notifications while Vanish is closed."
+    default:
+      return "Couldn\u2019t send a test notification. Check your connection and try again."
+  }
+}
+
+// Questions asked in a sheet before acting, in place of window.confirm/prompt.
+type Dialog =
+  | { kind: "delete"; msg: DecryptedMessage }
+  | { kind: "report"; msg: DecryptedMessage }
+  | { kind: "ban"; pid: string; name: string }
+  | { kind: "clear-all" }
+  | { kind: "nickname" }
+  | { kind: "topic" }
+  | null
+
+const REPORT_REASONS: [AbuseReportCategory, string][] = [
+  ["spam", "Spam"],
+  ["harassment", "Harassment"],
+  ["threat", "Threat or violence"],
+  ["other", "Something else"],
+]
+
+/** A one-line preview of a message, without formatting markers. */
+function previewOf(m: DecryptedMessage, max = 90): string {
+  const text = copyableText(m)
+  if (text) return plainText(text).replace(/\s+/g, " ").trim().slice(0, max)
+  return m.items && m.items.length > 0 ? "\u{1F4CE} Attachment" : "Message"
+}
 
 export function ChatRoom({
   session,
@@ -68,6 +183,9 @@ export function ChatRoom({
   const toast = useToast()
   const room = useRoom(session)
   const [panel, setPanel] = useState<Panel>(null)
+  const [dialog, setDialog] = useState<Dialog>(null)
+  // My message being edited in the composer.
+  const [editing, setEditing] = useState<DecryptedMessage | null>(null)
   const [selecting, setSelecting] = useState(false)
   const [selected, setSelected] = useState<Set<string>>(new Set())
   const [readOnce, setReadOnce] = useState<DecryptedMessage | null>(null)
@@ -80,16 +198,47 @@ export function ChatRoom({
   const [unread, setUnread] = useState(0)
   const [savePrompt, setSavePrompt] = useState(() => !vault.get(session.invite.roomId))
   const [notifOn, setNotifOn] = useState(() => notificationsEnabled())
-  const [muted, setMuted] = useState(() => !!vault.get(session.invite.roomId)?.muted)
+  const [permission, setPermission] = useState(() => notificationPermission())
+  const [notifyBanner, setNotifyBanner] = useState(() => !notifyBannerDismissed())
+  const [testing, setTesting] = useState(false)
+  const [alertMode, setAlertMode] = useState<AlertMode>(() => {
+    const saved = vault.get(session.invite.roomId)
+    return saved?.muted ? "none" : saved?.mentionsOnly ? "mentions" : "all"
+  })
+  // Link the user tapped, waiting for them to confirm before leaving Vanish.
+  const [linkToOpen, setLinkToOpen] = useState<string | null>(null)
+  // "New messages" divider: id of the first message that arrived unseen.
+  const [dividerId, setDividerId] = useState<string | null>(null)
+  // Incoming messages that arrived while scrolled up (for the jump pill).
+  const [newWhileUp, setNewWhileUp] = useState(0)
+  const lastReadAt = useRef(vault.get(session.invite.roomId)?.lastReadAt ?? null)
+  const dividerSeeded = useRef(false)
   const [searchOpen, setSearchOpen] = useState(false)
   const [query, setQuery] = useState("")
   const [matchIdx, setMatchIdx] = useState(-1)
 
   const isOwner = room.isOwner
+  const support = notificationSupport()
+  // Offer notifications in the chat itself: the switch in Room settings is easy
+  // to miss, and Safari only asks for permission from a tap. Saving the room
+  // comes first, since only a saved room can be reopened from a notification.
+  const showNotifyBanner =
+    notifyBanner &&
+    !selecting &&
+    !savePrompt &&
+    !notificationsTurnedOff() &&
+    ((support === "supported" && permission === "default") || support === "needs-install")
   const topic = room.topic
 
   const scrollRef = useRef<HTMLDivElement>(null)
+  // Latest messages for callbacks that must keep a stable identity (so the
+  // memoized message list doesn't re-render on every update).
+  const messagesRef = useRef(room.messages)
+  messagesRef.current = room.messages
   const nearBottom = useRef(true)
+  // Set briefly when I send, so the list scrolls to my message even if I had
+  // scrolled up.
+  const scrollToMineUntil = useRef(0)
   const lastCount = useRef(0)
   const unreadLen = useRef(0)
 
@@ -118,6 +267,27 @@ export function ChatRoom({
     }
   }, [])
 
+  // A room that isn't saved can't be reopened once you leave it, so it must not
+  // keep sending this device notifications either.
+  useEffect(
+    () => () => {
+      if (!vault.get(session.invite.roomId)) void unsubscribePush(roomAuth(session))
+    },
+    [session],
+  )
+
+  // Notification permission can change in the system settings while Vanish is
+  // in the background; pick that up when it comes back.
+  useEffect(() => {
+    const refresh = () => {
+      if (document.visibilityState !== "visible") return
+      setPermission(notificationPermission())
+      setNotifOn(notificationsEnabled())
+    }
+    document.addEventListener("visibilitychange", refresh)
+    return () => document.removeEventListener("visibilitychange", refresh)
+  }, [])
+
   // Unread title badge + notification sound for messages that arrive while the
   // tab is in the background. Muted rooms stay silent (badge still updates).
   useEffect(() => {
@@ -129,19 +299,91 @@ export function ChatRoom({
     if (incoming.length === 0) return
     if (document.visibilityState === "hidden") {
       setUnread((u) => u + incoming.length)
-      if (prefs.sound && !muted) playChime()
+      const alert =
+        alertMode === "all" ||
+        (alertMode === "mentions" && incoming.some((m) => mentionsName(m.text, session.username)))
+      if (prefs.sound && alert) playChime()
     }
-  }, [room.messages, prefs.sound, muted])
+  }, [room.messages, prefs.sound, alertMode, session.username])
+
+  // Place the "New messages" divider. On first load it goes before the first
+  // message from someone else that is newer than what this device last read;
+  // afterwards, before the first one that arrives while the tab is hidden or
+  // the user is scrolled up. Sending a message clears it.
+  const prevIds = useRef<Set<string> | null>(null)
+  useEffect(() => {
+    const msgs = room.messages
+    const fromOthers = (m: DecryptedMessage) => !m.mine && m.kind !== "system" && !m.deleted
+    if (!dividerSeeded.current) {
+      // Wait for history: local join/leave notices can render before it loads.
+      if (!msgs.some((m) => !m.id.startsWith("notice-"))) return
+      dividerSeeded.current = true
+      prevIds.current = new Set(msgs.map((m) => m.id))
+      const since = lastReadAt.current
+      if (since !== null) {
+        const first = msgs.find((m) => fromOthers(m) && m.createdAt > since)
+        if (first) setDividerId(first.id)
+      }
+      return
+    }
+    const seen = prevIds.current ?? new Set<string>()
+    const added = msgs.filter((m) => !seen.has(m.id))
+    prevIds.current = new Set(msgs.map((m) => m.id))
+    if (added.length === 0) return
+    if (added.some((m) => m.mine && m.kind !== "system")) {
+      setDividerId(null)
+      return
+    }
+    const incoming = added.filter(fromOthers)
+    if (incoming.length === 0) return
+    const away = document.visibilityState === "hidden" || !nearBottom.current
+    if (away) setDividerId((d) => d ?? incoming[0].id)
+    if (!nearBottom.current) setNewWhileUp((n) => n + incoming.length)
+  }, [room.messages])
+
+  // Remember how far this device has read, so the divider can be placed the
+  // next time the room opens. Saved when the tab hides or the room closes.
+  const latestAt = room.messages.length ? room.messages[room.messages.length - 1].createdAt : 0
+  const latestAtRef = useRef(latestAt)
+  latestAtRef.current = latestAt
+  useEffect(() => {
+    const roomId = session.invite.roomId
+    const save = () => {
+      if (latestAtRef.current && nearBottom.current) vault.setLastRead(roomId, latestAtRef.current)
+    }
+    const onVis = () => {
+      if (document.visibilityState === "hidden") save()
+    }
+    document.addEventListener("visibilitychange", onVis)
+    window.addEventListener("pagehide", save)
+    return () => {
+      save()
+      document.removeEventListener("visibilitychange", onVis)
+      window.removeEventListener("pagehide", save)
+    }
+  }, [session.invite.roomId])
+
+  // Display names that can be @mentioned, longest first (stable between renders).
+  const mentionList = useMemo(
+    () => mentionNames([...Object.values(room.names), session.username]),
+    [room.names, session.username],
+  )
+  // Names offered while typing "@": everyone but me.
+  const mentionSuggestions = useMemo(
+    () => mentionList.filter((name) => name.toLowerCase() !== session.username.toLowerCase()),
+    [mentionList, session.username],
+  )
 
   useEffect(() => {
     document.title = unread > 0 ? `(${unread}) Vanish` : "Vanish"
   }, [unread])
 
-  // When the visible viewport shrinks (mobile keyboard opening), keep the
-  // latest messages in view if the user was already at the bottom.
+  // When the chat gets shorter (mobile keyboard opening), keep the latest
+  // messages in view if the user was already at the bottom. The keyboard code
+  // resizes the chat on focus, sometimes before the viewport reports anything,
+  // so listen to its own event as well as the viewport.
   useEffect(() => {
     const vv = window.visualViewport
-    if (!vv) return
     const onResize = () => {
       if (nearBottom.current) {
         requestAnimationFrame(() =>
@@ -149,13 +391,25 @@ export function ChatRoom({
         )
       }
     }
-    vv.addEventListener("resize", onResize)
-    return () => vv.removeEventListener("resize", onResize)
+    vv?.addEventListener("resize", onResize)
+    window.addEventListener(VIEWPORT_EVENT, onResize)
+    // Size the chat for the keyboard state it opens (or closes) in.
+    refreshKeyboardViewport()
+    return () => {
+      vv?.removeEventListener("resize", onResize)
+      window.removeEventListener(VIEWPORT_EVENT, onResize)
+      refreshKeyboardViewport()
+    }
   }, [])
 
   useEffect(() => {
     if (room.error) toast(room.error)
   }, [room.error, toast])
+
+  // The two-step room delete starts over each time the actions sheet opens.
+  useEffect(() => {
+    if (panel !== "actions") setConfirmDelete(false)
+  }, [panel])
 
   useEffect(() => {
     if (room.deleted) {
@@ -163,12 +417,17 @@ export function ChatRoom({
     }
   }, [room.deleted, toast])
 
-  // Auto-scroll only when the user is near the bottom; otherwise surface a pill.
+  // Auto-scroll only when the user is near the bottom, or just sent a message;
+  // otherwise surface a pill.
   useEffect(() => {
     const grew = room.messages.length > lastCount.current
     lastCount.current = room.messages.length
     if (!grew) return
-    if (nearBottom.current) {
+    if (nearBottom.current || Date.now() < scrollToMineUntil.current) {
+      scrollToMineUntil.current = 0
+      nearBottom.current = true
+      setShowJump(false)
+      setNewWhileUp(0)
       requestAnimationFrame(() =>
         scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight }),
       )
@@ -224,12 +483,19 @@ export function ChatRoom({
     if (!el) return
     const gap = el.scrollHeight - el.scrollTop - el.clientHeight
     nearBottom.current = gap < 120
-    if (nearBottom.current) setShowJump(false)
+    if (nearBottom.current) {
+      setShowJump(false)
+      setNewWhileUp(0)
+    } else if (gap > Math.max(400, el.clientHeight * 0.75)) {
+      // Far enough up to need a shortcut back, even without new messages.
+      setShowJump(true)
+    }
   }
 
   function jumpToBottom() {
     scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: "smooth" })
     setShowJump(false)
+    setNewWhileUp(0)
   }
 
   // Scroll to a quoted message and briefly highlight it (inline style only, so
@@ -277,17 +543,67 @@ export function ChatRoom({
     setMatchIdx(-1)
   }
 
-  function toggleMute() {
-    const next = !muted
-    setMuted(next)
-    vault.setMuted(session.invite.roomId, next)
-    setPanel(null)
-    toast(next ? "Room muted on this device — no sounds or pop-up alerts" : "Room unmuted")
+  function cycleAlerts() {
+    const next: AlertMode =
+      alertMode === "all" ? "mentions" : alertMode === "mentions" ? "none" : "all"
+    setAlertMode(next)
+    vault.setAlertMode(session.invite.roomId, next)
+    // Muted means no background notifications either: stop this room pushing
+    // to this device, and sign it up again when unmuted.
+    if (notificationsEnabled()) {
+      if (next === "none") void unsubscribePush(roomAuth(session))
+      else if (alertMode === "none") void subscribePush(roomAuth(session))
+    }
+    toast(
+      next === "mentions"
+        ? "Alerts only when someone @mentions you (this device)"
+        : next === "none"
+          ? "Room muted on this device — no sounds or pop-up alerts"
+          : "Alerts on for every message",
+    )
+  }
+
+  const sendText = useCallback(
+    (text: string, opts?: SendOpts) => {
+      scrollToMineUntil.current = Date.now() + 2_000
+      void room.sendText(text, opts)
+    },
+    [room.sendText],
+  )
+  const sendMedia = useCallback(
+    (files: File[], caption: string, opts?: SendOpts) => {
+      scrollToMineUntil.current = Date.now() + 2_000
+      void room.sendMedia(files, caption, opts)
+    },
+    [room.sendMedia],
+  )
+
+  const pinMessage = useCallback(
+    (m: DecryptedMessage) => {
+      void room.setPinned(m).then((ok) => ok && toast("Message pinned for everyone"))
+    },
+    [room.setPinned, toast],
+  )
+
+  function openPinned() {
+    const id = room.pinned?.id
+    if (!id) return
+    if (scrollRef.current?.querySelector(`[data-mid="${id}"]`)) jumpToMessage(id)
+    else toast("That message is no longer in the chat")
+  }
+
+  async function copyLink(href: string) {
+    try {
+      await navigator.clipboard.writeText(href)
+      toast("Link copied")
+    } catch {
+      toast("Could not copy the link")
+    }
   }
 
   const toggleSelect = useCallback(
     (id: string) => {
-      const msg = room.messages.find((m) => m.id === id)
+      const msg = messagesRef.current.find((m) => m.id === id)
       if (msg && !msg.mine) {
         toast("You can prune only your own messages")
         return
@@ -299,7 +615,7 @@ export function ChatRoom({
         return next
       })
     },
-    [room.messages, toast],
+    [toast],
   )
 
   function cancelSelect() {
@@ -308,55 +624,71 @@ export function ChatRoom({
   }
 
   const startReply = useCallback((m: DecryptedMessage) => {
-    const preview =
-      m.text && !m.text.startsWith("⚠")
-        ? m.text.slice(0, 90)
-        : m.items && m.items.length > 0
-          ? "📎 Attachment"
-          : "Message"
-    setReplyTo({ id: m.id, username: m.username, preview })
+    setEditing(null)
+    setReplyTo({ id: m.id, username: m.username, preview: previewOf(m) })
   }, [])
 
-  const editMessage = useCallback(
-    (m: DecryptedMessage) => {
-      const next = window.prompt("Edit your message:", m.text ?? "")
-      if (next === null) return
-      const trimmed = next.trim()
-      if (trimmed && trimmed !== m.text) {
-        void room.editMessage(m.id, trimmed)
-        toast("Message edited")
+  // Editing happens in the composer: it shows the message's text, and sending
+  // saves the edit. Escape or the X cancels.
+  const editMessage = useCallback((m: DecryptedMessage) => {
+    setReplyTo(null)
+    setEditing(m)
+  }, [])
+
+  // Up arrow in an empty composer edits my latest message that can be edited.
+  const editLast = useCallback(() => {
+    const msgs = messagesRef.current
+    for (let i = msgs.length - 1; i >= 0; i--) {
+      if (canEditMessage(msgs[i])) {
+        editMessage(msgs[i])
+        return true
+      }
+    }
+    return false
+  }, [editMessage])
+
+  function saveEdit(text: string) {
+    const target = editing
+    setEditing(null)
+    if (target && text !== target.text) void room.editMessage(target.id, text)
+  }
+
+  // Stop editing if the message is deleted or expires meanwhile.
+  useEffect(() => {
+    if (!editing) return
+    const current = room.messages.find((m) => m.id === editing.id)
+    if (!current || !canEditMessage(current)) setEditing(null)
+  }, [room.messages, editing])
+
+  const copyMessage = useCallback(
+    async (m: DecryptedMessage) => {
+      const text = copyableText(m)
+      if (!text) return
+      try {
+        await navigator.clipboard.writeText(text)
+        toast("Copied")
+      } catch {
+        toast("Couldn\u2019t copy the text")
       }
     },
-    [room.editMessage, toast],
+    [toast],
   )
 
-  const deleteMessage = useCallback(
-    (m: DecryptedMessage) => {
-      if (window.confirm("Delete this message for everyone in the room?")) {
-        void room.deleteMessage(m.id)
-      }
-    },
-    [room.deleteMessage],
-  )
-  const reportMessage = useCallback(
-    (m: DecryptedMessage) => {
-      const raw = window.prompt(
-        "Report category: spam, harassment, threat, or other. Vanish sends metadata only—not the encrypted message.",
-        "spam",
-      )
-      if (raw === null) return
-      const category = raw.trim().toLowerCase() as AbuseReportCategory
-      if (!["spam", "harassment", "threat", "other"].includes(category)) {
-        toast("Choose spam, harassment, threat, or other")
-        return
-      }
-      void room
-        .reportMessage(m.id, category)
-        .then(() => toast("Report queued without sharing message contents"))
-        .catch(() => toast("Could not submit report"))
-    },
-    [room.reportMessage, toast],
-  )
+  const deleteMessage = useCallback((m: DecryptedMessage) => {
+    setDialog({ kind: "delete", msg: m })
+  }, [])
+
+  const reportMessage = useCallback((m: DecryptedMessage) => {
+    setDialog({ kind: "report", msg: m })
+  }, [])
+
+  function submitReport(m: DecryptedMessage, category: AbuseReportCategory) {
+    setDialog(null)
+    void room
+      .reportMessage(m.id, category)
+      .then(() => toast("Report sent. The message itself wasn\u2019t shared."))
+      .catch(() => toast("Couldn\u2019t send the report. Try again later."))
+  }
 
   function saveRoom() {
     if (vault.isLocked()) {
@@ -379,39 +711,78 @@ export function ChatRoom({
     toast("Saved — you can rejoin this room after a refresh")
   }
 
-  async function toggleNotifications() {
-    if (notifOn) {
-      setNotificationsEnabled(false)
-      setNotifOn(false)
-      if (prefs.sound) prefs.toggleSound()
-      void unsubscribePush(session)
-      toast("Notifications off")
+  // Must run straight from a tap: enableNotifications() asks for permission
+  // before anything else is awaited, which Safari and Firefox require.
+  async function turnOnNotifications() {
+    const result = await enableNotifications()
+    setPermission(notificationPermission())
+    if (result === "needs-install") {
+      toast(INSTALL_MESSAGE)
       return
     }
-    const result = await enableNotifications()
     if (result === "unsupported") {
-      toast("This browser can’t show notifications")
+      toast("This browser can\u2019t show notifications")
       return
     }
     if (result === "blocked") {
-      toast("Notifications are blocked — allow them in your browser’s site settings")
+      toast(BLOCKED_MESSAGE)
       return
     }
     setNotifOn(true)
+    setNotifyBanner(false)
     if (!prefs.sound) prefs.toggleSound()
-    void subscribePush(session)
-    toast("Notifications on — you’ll be alerted even when Vanish is closed")
+    const push = alertMode === "none" ? "muted" : await subscribePush(roomAuth(session))
+    toast(enabledMessage(push))
+    // Sign this device up with the other saved rooms too, not only this one.
+    void syncSavedRooms(vault.list().filter((r) => r.roomId !== session.invite.roomId))
+  }
+
+  function turnOffNotifications() {
+    setNotificationsEnabled(false)
+    setNotifOn(false)
+    if (prefs.sound) prefs.toggleSound()
+    // Dropping the browser's subscription silences every room at once; each
+    // one forgets this device the next time a push to it comes back "gone".
+    void unsubscribePush(roomAuth(session)).then(() => dropPushSubscription())
+    toast("Notifications off on this device")
+  }
+
+  function toggleNotifications() {
+    if (notifOn) turnOffNotifications()
+    else void turnOnNotifications()
+  }
+
+  function dismissNotifyBanner() {
+    setNotifyBanner(false)
+    try {
+      localStorage.setItem(NOTIFY_BANNER_KEY, "1")
+    } catch {
+      /* ignore */
+    }
+  }
+
+  async function testNotification() {
+    if (testing) return
+    setTesting(true)
+    toast("Sending a test notification in 5 seconds. Lock your phone or switch apps to see it arrive.")
+    try {
+      const result = await sendTestPush(session, 5000)
+      // If they put the app away, the notification itself is the answer.
+      if (document.visibilityState === "visible") toast(testResultMessage(result))
+    } finally {
+      setTesting(false)
+    }
   }
 
   function editTopic() {
-    const next = window.prompt(
-      "Set an encrypted room topic (everyone with the invite key can read it):",
-      topic,
-    )
-    if (next === null) return
-    void room.setTopic(next.trim())
     setPanel(null)
-    toast(next.trim() ? "Topic updated" : "Topic cleared")
+    setDialog({ kind: "topic" })
+  }
+
+  function saveTopic(next: string) {
+    setDialog(null)
+    if (next === topic) return
+    void room.setTopic(next).then((ok) => ok && toast(next ? "Topic updated" : "Topic cleared"))
   }
 
   function exportTranscript() {
@@ -463,13 +834,53 @@ export function ChatRoom({
   }
 
   function changeNickname() {
-    const name = window.prompt("Choose a new display name for this room:", session.username)
-    if (name && name.trim()) {
-      room.rename(name.trim())
-      setPanel(null)
-      toast("Nickname updated")
-    }
+    setPanel(null)
+    setDialog({ kind: "nickname" })
   }
+
+  function saveNickname(name: string) {
+    setDialog(null)
+    if (name === session.username) return
+    room.rename(name)
+    toast("Nickname updated")
+  }
+
+  function clearAll() {
+    setDialog(null)
+    void room.pruneAll().then((ok) => ok && toast("Cleared all messages"))
+  }
+
+  // Ban from the member list, after a confirm sheet that returns to the list.
+  function askBan(pid: string, name: string) {
+    setPanel(null)
+    setDialog({ kind: "ban", pid, name })
+  }
+
+  function closeBanDialog(ban: boolean) {
+    if (ban && dialog?.kind === "ban") void room.banMember(dialog.pid)
+    setDialog(null)
+    setPanel("members")
+  }
+
+  // Messages still counting down that "Never" could keep (read-once messages
+  // and deleted placeholders always expire, so they don't count).
+  // room.messages never includes decoys, so hidden cover traffic is never kept.
+  const keepableIds = useMemo(
+    () =>
+      room.messages
+        .filter((m) => m.expiresAt !== null && !m.burn && !m.deleted && !m.pending)
+        .map((m) => m.id),
+    [room.messages],
+  )
+  const changeTimer = useCallback(
+    (ttlMs: number, opts?: { keepExisting?: boolean }) =>
+      room.setMessageTimer(ttlMs, opts?.keepExisting ? { keepIds: keepableIds } : undefined),
+    [room.setMessageTimer, keepableIds],
+  )
+  // The room keeps at most MAX_MESSAGES_PER_ROOM; warn before old ones go.
+  const [capWarningDismissed, setCapWarningDismissed] = useState(false)
+  const nearCap =
+    !capWarningDismissed && room.messages.length >= Math.floor(MAX_MESSAGES_PER_ROOM * 0.9)
 
   const typingText = useMemo(() => {
     const names = room.typing.map((t) => t.username)
@@ -585,6 +996,7 @@ export function ChatRoom({
                 <span className={`dot ${room.connState}`} />
                 {labelFor(room.connState)}
                 <MemberDots count={room.participantCount} onClick={() => setPanel("members")} />
+                {room.room && <ChatTimerChip ttlMs={room.room.defaultTtlMs} />}
                 <RoomTimer destroyAt={room.room?.destroyAt ?? null} />
               </span>
             </div>
@@ -615,6 +1027,42 @@ export function ChatRoom({
           </>
         )}
       </div>
+
+      {room.pinned && !selecting && (
+        <div className="pin-banner">
+          <button type="button" className="pin-banner-body" onClick={openPinned}>
+            <Pin size={14} aria-hidden="true" />
+            <span className="pin-label">Pinned</span>
+            <span className="pin-text">
+              {room.pinned.username ? <b>{room.pinned.username}: </b> : null}
+              {room.pinned.preview}
+            </span>
+          </button>
+          {isOwner && (
+            <IconButton
+              icon={<PinOff size={15} />}
+              label="Unpin message"
+              onClick={() => {
+                void room.setPinned(null).then((ok) => ok && toast("Message unpinned"))
+              }}
+            />
+          )}
+        </div>
+      )}
+
+      {nearCap && !selecting && (
+        <div className="cap-banner" role="status">
+          <span>
+            This chat keeps the latest {MAX_MESSAGES_PER_ROOM.toLocaleString()} messages. Older ones
+            are removed as new ones arrive{room.room && isNeverExpireTtl(room.room.defaultTtlMs) ? ", even with the timer off" : ""}.
+          </span>
+          <IconButton
+            icon={<X size={15} />}
+            label="Dismiss"
+            onClick={() => setCapWarningDismissed(true)}
+          />
+        </div>
+      )}
 
       {searchOpen && !selecting && (
         <div className="search-bar" style={SEARCH_BAR}>
@@ -658,6 +1106,27 @@ export function ChatRoom({
         </div>
       )}
 
+      {showNotifyBanner && (
+        <div className="save-banner" role="status">
+          <BellRing size={16} />
+          <span>
+            {support === "needs-install"
+              ? "To get notifications on iPhone or iPad, add Vanish to your Home Screen and open it from there."
+              : "Get notified when new messages arrive, even when Vanish is closed."}
+          </span>
+          <div className="save-banner-actions">
+            {support === "supported" && (
+              <button className="btn btn-primary" onClick={() => void turnOnNotifications()}>
+                Turn on
+              </button>
+            )}
+            <button className="btn btn-ghost" onClick={dismissNotifyBanner}>
+              {support === "supported" ? "Not now" : "Got it"}
+            </button>
+          </div>
+        </div>
+      )}
+
       {savePrompt && !selecting && (
         <div className="save-banner">
           <BookmarkPlus size={16} />
@@ -692,8 +1161,13 @@ export function ChatRoom({
           )}
           {room.messages.map((m, i) => {
             const prev = room.messages[i - 1]
+            // Times show only the hour, so mark where each day starts.
+            const newDay = !prev || dayKey(prev.createdAt) !== dayKey(m.createdAt)
             const showWho =
-              !prev || prev.participantId !== m.participantId || prev.kind === "system"
+              newDay ||
+              !prev ||
+              prev.participantId !== m.participantId ||
+              prev.kind === "system"
             const seen = (room.readByMessage[m.id]?.length ?? 0) > 0
             const seenByNames =
               m.id === lastMineId
@@ -702,28 +1176,43 @@ export function ChatRoom({
                     .map((pid) => room.names[pid] || "someone")
                 : undefined
             return (
-              <MessageItem
-                key={m.id}
-                session={session}
-                msg={m}
-                showWho={showWho}
-                selecting={selecting}
-                selected={selected.has(m.id)}
-                seen={seen}
-                seenByNames={seenByNames}
-                replyCount={replyInfo.counts.get(m.id) ?? 0}
-                firstReplyId={replyInfo.firstReply.get(m.id)}
-                onToggleSelect={toggleSelect}
-                onReact={room.toggleReaction}
-                onReply={startReply}
-                onEdit={editMessage}
-                onDelete={deleteMessage}
-                onReport={reportMessage}
-                onOpenMedia={setViewer}
-                onOpenOnce={setReadOnce}
-                onRetry={room.retrySend}
-                onJumpTo={jumpToMessage}
-              />
+              <Fragment key={m.id}>
+                {newDay && (
+                  <div className="day-divider" role="separator">
+                    <span>{formatDay(m.createdAt)}</span>
+                  </div>
+                )}
+                {m.id === dividerId && (
+                  <div className="new-divider" role="separator" aria-label="New messages">
+                    <span>New messages</span>
+                  </div>
+                )}
+                <MessageItem
+                  session={session}
+                  msg={m}
+                  showWho={showWho}
+                  selecting={selecting}
+                  selected={selected.has(m.id)}
+                  seen={seen}
+                  seenByNames={seenByNames}
+                  replyCount={replyInfo.counts.get(m.id) ?? 0}
+                  firstReplyId={replyInfo.firstReply.get(m.id)}
+                  onToggleSelect={toggleSelect}
+                  onReact={room.toggleReaction}
+                  onReply={startReply}
+                  onCopy={copyMessage}
+                  onEdit={editMessage}
+                  onDelete={deleteMessage}
+                  onReport={reportMessage}
+                  onOpenMedia={setViewer}
+                  onOpenOnce={setReadOnce}
+                  onRetry={room.retrySend}
+                  onJumpTo={jumpToMessage}
+                  names={mentionList}
+                  onOpenLink={setLinkToOpen}
+                  onPin={isOwner ? pinMessage : undefined}
+                />
+              </Fragment>
             )
           })}
         </div>
@@ -737,7 +1226,10 @@ export function ChatRoom({
 
         {showJump && (
           <button className="jump-pill" onClick={jumpToBottom}>
-            <ArrowDown size={15} /> {unread > 0 ? `${unread} new` : "New messages"}
+            <ArrowDown size={15} />{" "}
+            {newWhileUp > 0
+              ? `${newWhileUp} new message${newWhileUp === 1 ? "" : "s"}`
+              : "Jump to latest"}
           </button>
         )}
       </div>
@@ -764,13 +1256,21 @@ export function ChatRoom({
         uploads={room.uploads}
         onCancelUpload={room.cancelUpload}
         defaultTtlMs={room.room?.defaultTtlMs ?? 86_400_000}
+        onChangeTimer={changeTimer}
+        keepableCount={keepableIds.length}
+        timerLocked={!!room.room?.timerLocked && !isOwner}
         defaultBurn={room.room?.burnAfterRead ?? false}
         roomId={session.invite.roomId}
         replyTo={replyTo}
         onCancelReply={() => setReplyTo(null)}
-        onSend={room.sendText}
-        onSendMedia={room.sendMedia}
+        onSend={sendText}
+        onSendMedia={sendMedia}
         onTyping={room.notifyTyping}
+        editing={editing ? { id: editing.id, text: editing.text ?? "" } : null}
+        onSaveEdit={saveEdit}
+        onCancelEdit={() => setEditing(null)}
+        onEditLast={editLast}
+        mentionNames={mentionSuggestions}
       />
 
       {readOnce && (
@@ -814,7 +1314,7 @@ export function ChatRoom({
                   {isOwner && p.pid !== session.participantId && (
                     <button
                       className={`btn ${p.banned ? "" : "btn-danger"}`}
-                      onClick={() => (p.banned ? room.unbanMember(p.pid) : room.banMember(p.pid))}
+                      onClick={() => (p.banned ? room.unbanMember(p.pid) : askBan(p.pid, p.name))}
                     >
                       {p.banned ? (
                         "Unban"
@@ -859,6 +1359,15 @@ export function ChatRoom({
               {notifOn ? <Bell size={18} /> : <BellOff size={18} />}{" "}
               {notifOn ? "Turn notifications off" : "Enable notifications"}
             </button>
+            {notifOn && (
+              <button className="btn" disabled={testing} onClick={() => void testNotification()}>
+                <BellRing size={18} /> {testing ? "Sending a test\u2026" : "Send a test notification"}
+              </button>
+            )}
+            {support === "needs-install" && <p className="hint">{INSTALL_MESSAGE}</p>}
+            {support === "supported" && !notifOn && permission === "denied" && (
+              <p className="hint">{BLOCKED_MESSAGE}</p>
+            )}
             <button className="btn" onClick={() => setPanel("invite-qr")}>
               <QrCode size={18} /> Show invite QR
             </button>
@@ -904,10 +1413,43 @@ export function ChatRoom({
               you’re actually chatting. Recipients silently ignore them — only the timing pattern of
               your traffic is masked.
             </p>
-            <button className="btn btn-block" onClick={toggleMute}>
-              {muted ? <Volume2 size={16} /> : <VolumeX size={16} />}{" "}
-              {muted ? "Unmute this room" : "Mute this room (this device)"}
+            <button
+              className="btn btn-block"
+              onClick={cycleAlerts}
+              title="Sounds and pop-up alerts on this device. Tap to change."
+            >
+              {alertMode === "none" ? (
+                <VolumeX size={16} />
+              ) : alertMode === "mentions" ? (
+                <AtSign size={16} />
+              ) : (
+                <Volume2 size={16} />
+              )}{" "}
+              Alerts (this device): {ALERT_LABEL[alertMode]}
             </button>
+            {isOwner && (
+              <button
+                className="btn btn-block"
+                aria-pressed={!!room.room?.timerLocked}
+                onClick={() => {
+                  const next = !room.room?.timerLocked
+                  void room
+                    .setTimerLocked(next)
+                    .then(
+                      (ok) =>
+                        ok &&
+                        toast(
+                          next
+                            ? "Only you can change the disappearing timer now"
+                            : "Anyone in the room can change the timer again",
+                        ),
+                    )
+                }}
+              >
+                <Timer size={16} /> Timer changes:{" "}
+                {room.room?.timerLocked ? "only you" : "anyone in the room"}
+              </button>
+            )}
             <button className="btn btn-block" onClick={exportTranscript}>
               <Download size={16} /> Export transcript (this device)
             </button>
@@ -924,12 +1466,11 @@ export function ChatRoom({
               <button
                 className="btn btn-block"
                 onClick={() => {
-                  void room.pruneAll()
                   setPanel(null)
-                  toast("Cleared all messages")
+                  setDialog({ kind: "clear-all" })
                 }}
               >
-                <Trash2 size={16} /> Clear all visible messages
+                <Trash2 size={16} /> Clear all messages
               </button>
             )}
             <button className="btn btn-danger btn-block" onClick={panic}>
@@ -959,6 +1500,138 @@ export function ChatRoom({
         </Sheet>
       )}
 
+      {dialog?.kind === "delete" && (
+        <ConfirmSheet
+          title="Delete this message?"
+          icon={<Trash2 size={18} />}
+          confirmLabel="Delete for everyone"
+          danger
+          onConfirm={() => {
+            setDialog(null)
+            void room.deleteMessage(dialog.msg.id)
+          }}
+          onClose={() => setDialog(null)}
+        >
+          <p className="confirm-quote">{previewOf(dialog.msg, 140)}</p>
+          <p className="hint">
+            It will be removed for everyone in the room, and they’ll see that a message was
+            deleted.
+          </p>
+        </ConfirmSheet>
+      )}
+      {dialog?.kind === "report" && (
+        <Sheet title="Report this message" icon={<Flag size={18} />} onClose={() => setDialog(null)}>
+          <div className="stack">
+            <p className="confirm-quote">{previewOf(dialog.msg, 140)}</p>
+            <p className="hint">
+              Choose a reason. The report includes only the reason and anonymous ids. The message
+              itself stays encrypted and isn’t shared.
+            </p>
+            {REPORT_REASONS.map(([category, label]) => (
+              <button
+                key={category}
+                type="button"
+                className="btn btn-block"
+                onClick={() => submitReport(dialog.msg, category)}
+              >
+                {label}
+              </button>
+            ))}
+            <button type="button" className="btn btn-ghost btn-block" onClick={() => setDialog(null)}>
+              Cancel
+            </button>
+          </div>
+        </Sheet>
+      )}
+      {dialog?.kind === "clear-all" && (
+        <ConfirmSheet
+          title="Clear all messages?"
+          icon={<Trash2 size={18} />}
+          confirmLabel="Clear for everyone"
+          danger
+          onConfirm={clearAll}
+          onClose={() => setDialog(null)}
+        >
+          <p className="hint">
+            Every message in this chat, including attachments, is removed for everyone. The room
+            itself stays open. This can’t be undone.
+          </p>
+        </ConfirmSheet>
+      )}
+      {dialog?.kind === "ban" && (
+        <ConfirmSheet
+          title={`Ban ${dialog.name}?`}
+          icon={<Ban size={18} />}
+          confirmLabel="Ban from this room"
+          danger
+          onConfirm={() => closeBanDialog(true)}
+          onClose={() => closeBanDialog(false)}
+        >
+          <p className="hint">
+            They’re removed from the room right away. You can unban them later from the member
+            list.
+          </p>
+        </ConfirmSheet>
+      )}
+      {dialog?.kind === "nickname" && (
+        <PromptSheet
+          title="Change your nickname"
+          icon={<Pencil size={18} />}
+          label="Display name"
+          hint="This changes your name in this room only."
+          initialValue={session.username}
+          maxLength={32}
+          onSubmit={saveNickname}
+          onClose={() => setDialog(null)}
+        />
+      )}
+      {dialog?.kind === "topic" && (
+        <PromptSheet
+          title="Room topic"
+          icon={<Tag size={18} />}
+          label="Topic"
+          hint="Encrypted like messages, so everyone with the invite can read it. Leave it empty to remove the topic."
+          initialValue={topic}
+          maxLength={200}
+          allowEmpty
+          confirmLabel="Save topic"
+          onSubmit={saveTopic}
+          onClose={() => setDialog(null)}
+        />
+      )}
+
+      {linkToOpen && (
+        <Sheet
+          title="Open this link?"
+          icon={<ExternalLink size={18} />}
+          onClose={() => setLinkToOpen(null)}
+        >
+          <div className="stack">
+            <code className="link-preview-url">{linkToOpen}</code>
+            <p className="hint">
+              This opens a site outside Vanish in a new tab. Like any link, that site will see your
+              IP address. Vanish never loads links on its own, so nobody else is exposed.
+            </p>
+            <a
+              className="btn btn-primary btn-block"
+              href={linkToOpen}
+              target="_blank"
+              rel="noopener noreferrer nofollow"
+              referrerPolicy="no-referrer"
+              onClick={() => setLinkToOpen(null)}
+            >
+              <ExternalLink size={16} /> Open link
+            </a>
+            <button className="btn btn-block" onClick={() => void copyLink(linkToOpen)}>
+              <Copy size={16} /> Copy link
+            </button>
+            <button className="btn btn-ghost btn-block" onClick={() => setLinkToOpen(null)}>
+              Cancel
+            </button>
+          </div>
+        </Sheet>
+      )}
+
       {viewer && <MediaViewer session={session} item={viewer} onClose={() => setViewer(null)} />}
     </div>
   )
@@ -984,15 +1657,23 @@ function MemberDots({ count, onClick }: { count: number; onClick?: () => void })
 }
 
 // Ticks once a second to show how long until the whole room self-destructs.
+// The chat-wide disappearing timer, always visible in the header so nobody has
+// to open the composer to know whether messages here are kept.
+function ChatTimerChip({ ttlMs }: { ttlMs: number }) {
+  const never = isNeverExpireTtl(ttlMs)
+  const label = never ? "Kept" : formatTtlShort(ttlMs)
+  const title = never
+    ? "Disappearing messages are off: messages stay until deleted"
+    : `Messages disappear ${formatTtlShort(ttlMs)} after they're sent`
+  return (
+    <span className={`chat-timer-chip${never ? " kept" : ""}`} title={title} aria-label={title}>
+      {never ? <InfinityIcon size={11} /> : <Timer size={11} />} {label}
+    </span>
+  )
+}
+
 function RoomTimer({ destroyAt }: { destroyAt: number | null }) {
-  const [, setTick] = useState(0)
-  useEffect(() => {
-    if (!destroyAt) return
-    const t = setInterval(() => setTick((n) => (n + 1) % 3600), 1000)
-    return () => clearInterval(t)
-  }, [destroyAt])
-  if (!destroyAt) return null
-  const left = formatCountdown(destroyAt)
+  const left = useCountdown(destroyAt)
   if (!left) return null
   return (
     <span className="room-timer" title="This room self-destructs automatically">

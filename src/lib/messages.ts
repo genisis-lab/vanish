@@ -25,6 +25,7 @@ import {
   utf8,
   verifyEd25519,
 } from "@shared/crypto"
+import { formatTtlShort, isNeverExpireTtl } from "@shared/constants"
 import { padText } from "@shared/padding"
 import type { EncryptedMediaRef, MessageKind, StoredMessage } from "@shared/types"
 import type { MediaManifestItem } from "./media"
@@ -57,9 +58,21 @@ export interface MediaPayload {
   sig?: string
 }
 export interface SystemPayload {
-  event: "join" | "leave" | "notice"
+  event: "join" | "leave" | "notice" | "timer"
   username?: string
   text: string
+  /** event "timer": the room's new disappearing-message timer. */
+  ttlMs?: number
+  /** event "timer" to "never": messages already in the chat were kept too. */
+  keptExisting?: boolean
+}
+
+/** Chat line for a timer change, built from the TTL rather than trusting text. */
+export function timerNoticeText(who: string, ttlMs: number, keptExisting = false): string {
+  if (!isNeverExpireTtl(ttlMs)) return `${who} set messages to disappear after ${formatTtlShort(ttlMs)}.`
+  return keptExisting
+    ? `${who} turned off disappearing messages and kept the ones already here.`
+    : `${who} turned off disappearing messages.`
 }
 export interface ReactionPayload {
   emoji: string
@@ -98,6 +111,8 @@ export interface DecryptedMessage {
   decoy?: boolean
   /** transient client-only send state */
   pending?: boolean
+  /** client-only: the TTL requested at send time, so a retry keeps "never" */
+  sendTtlMs?: number
   failed?: boolean
   /** per-sender signature result: "ok" valid, "bad" present-but-invalid,
    * "none" unsigned (legacy/unsupported). undefined for system/undecryptable. */
@@ -290,6 +305,35 @@ export async function encodeTopic(session: RoomSession, topic: string): Promise<
   return encryptString(session.keys.msgKey, JSON.stringify({ topic }), aad(session, "topic"))
 }
 
+// ---------- encrypted pinned message ----------
+//
+// Owner-set; opaque to the server (own AAD context). Carries the message id so
+// members can jump to it, plus a short preview that survives if the message
+// itself expires.
+export interface PinnedRef {
+  id: string
+  username: string
+  preview: string
+}
+
+export async function encodePin(session: RoomSession, pin: PinnedRef): Promise<string> {
+  return encryptString(session.keys.msgKey, JSON.stringify(pin), aad(session, "pin"))
+}
+
+export async function decodePin(session: RoomSession, envelope: string): Promise<PinnedRef | null> {
+  try {
+    const p = await decryptJson<PinnedRef>(session.keys.msgKey, envelope, aad(session, "pin"))
+    if (typeof p.id !== "string" || typeof p.preview !== "string") return null
+    return {
+      id: p.id,
+      username: String(p.username ?? "").slice(0, 32),
+      preview: p.preview.slice(0, 140),
+    }
+  } catch {
+    return null
+  }
+}
+
 export async function decodeTopic(session: RoomSession, envelope: string): Promise<string> {
   try {
     const p = await decryptJson<{ topic: string }>(
@@ -332,8 +376,11 @@ export async function decodeMessage(
     if (stored.kind === "system") {
       const p = await decryptJson<SystemPayload>(session.keys.msgKey, stored.envelope, aad(session, "msg"))
       base.system = p
-      base.username = p.username || "system"
-      base.text = p.text
+      base.username = (p.username || "Someone").slice(0, 32)
+      base.text =
+        p.event === "timer" && typeof p.ttlMs === "number"
+          ? timerNoticeText(mine ? "You" : base.username, p.ttlMs, p.keptExisting === true)
+          : p.text
     } else if (stored.kind === "media") {
       const p = await decryptMsgJson<MediaPayload>(session, stored.envelope, aad(session, "msg"))
       const refs = new Map((stored.media ?? []).map((ref) => [ref.objectKey, ref.size]))

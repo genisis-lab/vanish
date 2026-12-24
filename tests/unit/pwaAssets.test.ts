@@ -82,17 +82,18 @@ describe("PWA icons", () => {
   const html = readFileSync(new URL("../../index.html", import.meta.url), "utf8")
 
   it("publishes dedicated any-purpose and maskable launcher icons", () => {
+    expect(manifest.icons.every((icon: { type: string }) => icon.type === "image/png")).toBe(true)
     expect(manifest.icons).toEqual(
       expect.arrayContaining([
-        expect.objectContaining({ src: "/icon-192.png", sizes: "192x192", purpose: "any" }),
-        expect.objectContaining({ src: "/icon-512.png", sizes: "512x512", purpose: "any" }),
+        expect.objectContaining({ src: "/icon-192.png?v=2", sizes: "192x192", purpose: "any" }),
+        expect.objectContaining({ src: "/icon-512.png?v=2", sizes: "512x512", purpose: "any" }),
         expect.objectContaining({
-          src: "/icon-maskable-192.png",
+          src: "/icon-maskable-192.png?v=2",
           sizes: "192x192",
           purpose: "maskable",
         }),
         expect.objectContaining({
-          src: "/icon-maskable-512.png",
+          src: "/icon-maskable-512.png?v=2",
           sizes: "512x512",
           purpose: "maskable",
         }),
@@ -102,7 +103,7 @@ describe("PWA icons", () => {
 
   it("uses a correctly sized Apple touch icon", () => {
     expect(html).toContain(
-      '<link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />',
+      '<link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png?v=2" />',
     )
     const icon = readPng("apple-touch-icon.png")
     expect([icon.width, icon.height]).toEqual([180, 180])
@@ -117,10 +118,49 @@ describe("PWA icons", () => {
   ])("renders %s at full canvas size", (path, size) => {
     const icon = readPng(path)
     expect([icon.width, icon.height]).toEqual([size, size])
+    for (const x of [0, size - 1]) {
+      for (const y of [0, size - 1]) {
+        const corner = icon.pixel(x, y)
+        expect(corner.alpha).toBe(255)
+        expect(corner.red).toBeGreaterThan(200)
+        expect(corner.blue).toBeLessThan(60)
+      }
+    }
     const center = icon.pixel(Math.floor(size / 2), Math.floor(size / 2))
     expect(center.alpha).toBe(255)
     expect(center.red).toBeGreaterThan(200)
     expect(center.green).toBeGreaterThan(60)
     expect(center.blue).toBeLessThan(60)
+  })
+})
+
+describe("notification images", () => {
+  const sw = readFileSync(new URL("../../public/sw.js", import.meta.url), "utf8")
+
+  it("uses raster icons, which Android can draw (it can't draw SVG)", () => {
+    expect(sw).toContain('const ICON = "/icon-192.png"')
+    expect(sw).toContain('const BADGE = "/badge-96.png"')
+    expect(sw).toMatch(/const SHELL = \[[^\]]*"\/badge-96\.png"/)
+  })
+
+  it("has a status-bar badge that is a white shape on transparency", () => {
+    // Android paints the badge's alpha channel in one colour; anything else
+    // shows up as a solid white square.
+    const badge = readPng("badge-96.png")
+    expect([badge.width, badge.height]).toEqual([96, 96])
+    let opaque = 0
+    for (let y = 0; y < 96; y += 1) {
+      for (let x = 0; x < 96; x += 1) {
+        const { red, green, blue, alpha } = badge.pixel(x, y)
+        if (alpha === 0) continue
+        expect(Math.min(red, green, blue)).toBeGreaterThan(230)
+        if (alpha === 255) opaque += 1
+      }
+    }
+    expect(badge.pixel(0, 0).alpha).toBe(0)
+    expect(badge.pixel(95, 95).alpha).toBe(0)
+    // A real shape: neither a speck nor the whole square.
+    expect(opaque).toBeGreaterThan(96 * 96 * 0.15)
+    expect(opaque).toBeLessThan(96 * 96 * 0.75)
   })
 })

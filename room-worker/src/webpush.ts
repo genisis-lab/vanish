@@ -77,15 +77,27 @@ async function hkdf(
   return t1.slice(0, length)
 }
 
+/** Fixed inputs for tests that check the output against RFC 8291's example. */
+export interface EncryptForTest {
+  serverKeys?: CryptoKeyPair
+  salt?: Uint8Array
+}
+
 // RFC 8291 §3.4 + RFC 8188 §2: encrypt `plaintext` into a single aes128gcm
 // record addressed to the subscription's public key.
-async function encryptPayload(sub: PushSubscription, plaintext: Uint8Array): Promise<Uint8Array> {
+export async function encryptPayload(
+  sub: PushSubscription,
+  plaintext: Uint8Array,
+  fixed: EncryptForTest = {},
+): Promise<Uint8Array> {
   const uaPublic = b64urlToBytes(sub.keys.p256dh)
   const authSecret = b64urlToBytes(sub.keys.auth)
 
-  const asPair = (await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, [
-    "deriveBits",
-  ])) as CryptoKeyPair
+  const asPair =
+    fixed.serverKeys ??
+    ((await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, [
+      "deriveBits",
+    ])) as CryptoKeyPair)
   const asPublic = new Uint8Array(await crypto.subtle.exportKey("raw", asPair.publicKey))
 
   const uaKey = await crypto.subtle.importKey(
@@ -104,7 +116,7 @@ async function encryptPayload(sub: PushSubscription, plaintext: Uint8Array): Pro
   const ikm = await hkdf(authSecret, ecdh, keyInfo, 32)
 
   // Content encryption key + nonce from a fresh random salt.
-  const salt = crypto.getRandomValues(new Uint8Array(16))
+  const salt = fixed.salt ?? crypto.getRandomValues(new Uint8Array(16))
   const cek = await hkdf(salt, ikm, concat(encoder.encode("Content-Encoding: aes128gcm"), NULL), 16)
   const nonce = await hkdf(salt, ikm, concat(encoder.encode("Content-Encoding: nonce"), NULL), 12)
 
@@ -151,16 +163,98 @@ async function vapidAuthHeader(endpoint: string, vapid: VapidKeys): Promise<stri
   return "vapid t=" + jwt + ", k=" + vapid.publicKey
 }
 
+// The VAPID `sub` claim. Apple's push service answers 403 BadJwtToken unless it
+// is a plain mailto: or https: URL, and a secret pasted as "mailto: me@x.com",
+// "<me@x.com>" or a bare address is easy to set by accident. Tidy those into a
+// plain mailto:, and fall back to the default for anything else.
+export function normalizeVapidSubject(raw: string | undefined, fallback: string): string {
+  let s = (raw ?? "").trim()
+  if (!s) return fallback
+  if (/^mailto:/i.test(s)) s = s.slice("mailto:".length)
+  else if (/^https:\/\//i.test(s)) {
+    try {
+      const url = new URL(s)
+      return url.protocol === "https:" && url.hostname && !/\s/.test(s) ? s : fallback
+    } catch {
+      return fallback
+    }
+  }
+  const email = s.replace(/\s+/g, "").replace(/^<|>$/g, "")
+  return /^[^@<>\s]+@[^@<>\s]+\.[^@<>\s]+$/.test(email) ? "mailto:" + email : fallback
+}
+
+export type VapidProblem = "missing" | "bad-public-key" | "bad-private-key" | "key-mismatch"
+
 /**
- * Deliver a single Web Push message. Returns the push service HTTP status
- * (201 on success; 404/410 mean the subscription is gone and should be dropped).
+ * Check that the configured keys are usable and belong together. A private key
+ * from one pair and a public key from another sign pushes every push service
+ * rejects, and nothing else would ever say so.
  */
+export async function checkVapidKeys(
+  publicKey: string | undefined,
+  privateKey: string | undefined,
+): Promise<VapidProblem | null> {
+  if (!publicKey?.trim() || !privateKey?.trim()) return "missing"
+  const decode = (s: string): Uint8Array | null => {
+    try {
+      return b64urlToBytes(s.trim())
+    } catch {
+      return null
+    }
+  }
+  const pub = decode(publicKey)
+  if (!pub || pub.length !== 65 || pub[0] !== 4) return "bad-public-key"
+  const d = decode(privateKey)
+  if (!d || d.length !== 32) return "bad-private-key"
+  try {
+    const signer = await importVapidKey({
+      publicKey: publicKey.trim(),
+      privateKey: privateKey.trim(),
+      subject: "",
+    })
+    const verifier = await crypto.subtle.importKey(
+      "raw",
+      asBufferSource(pub),
+      { name: "ECDSA", namedCurve: "P-256" },
+      false,
+      ["verify"],
+    )
+    const probe = encoder.encode("vanish-vapid-check")
+    const sig = await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, signer, asBufferSource(probe))
+    const ok = await crypto.subtle.verify(
+      { name: "ECDSA", hash: "SHA-256" },
+      verifier,
+      sig,
+      asBufferSource(probe),
+    )
+    return ok ? null : "key-mismatch"
+  } catch {
+    // Import fails when the point is off the curve or d doesn't match it.
+    return "key-mismatch"
+  }
+}
+
+export interface SendOptions {
+  /** Seconds the push service may hold the message for an offline device. */
+  ttlSeconds?: number
+  urgency?: "very-low" | "low" | "normal" | "high"
+}
+
+export interface PushResult {
+  /** Push service HTTP status: 201 accepted; 404/410 mean the device is gone. */
+  status: number
+  /** Apple's short reason for a rejection (e.g. "BadJwtToken"), when given. */
+  reason?: string
+}
+
+/** Deliver a single Web Push message and report what the push service said. */
 export async function sendWebPush(
   sub: PushSubscription,
   payload: string,
   vapid: VapidKeys,
-  ttlSeconds = 60,
-): Promise<number> {
+  opts: SendOptions = {},
+): Promise<PushResult> {
+  const ttl = Math.max(0, Math.min(MAX_PUSH_TTL_SECONDS, Math.floor(opts.ttlSeconds ?? 60)))
   const body = await encryptPayload(sub, encoder.encode(payload))
   const auth = await vapidAuthHeader(sub.endpoint, vapid)
   const res = await fetch(sub.endpoint, {
@@ -169,12 +263,30 @@ export async function sendWebPush(
     headers: {
       "Content-Encoding": "aes128gcm",
       "Content-Type": "application/octet-stream",
-      TTL: String(ttlSeconds),
-      Urgency: "high",
+      TTL: String(ttl),
+      Urgency: opts.urgency ?? "high",
       Authorization: auth,
     },
     body: body as unknown as BodyInit,
   })
-  await res.body?.cancel()
-  return res.status
+  if (res.status >= 200 && res.status < 300) {
+    await res.body?.cancel()
+    return { status: res.status }
+  }
+  return { status: res.status, reason: await rejectionReason(res) }
 }
+
+// Apple explains rejections as {"reason":"BadJwtToken"}; other services send
+// free text or HTML. Keep only a short, plain reason word for the logs.
+async function rejectionReason(res: Response): Promise<string | undefined> {
+  try {
+    const text = (await res.text()).slice(0, 2048)
+    const reason = (JSON.parse(text) as { reason?: unknown }).reason
+    return typeof reason === "string" && /^[A-Za-z]{1,64}$/.test(reason) ? reason : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/** Longest a push service may hold a ping for a device that is offline. */
+export const MAX_PUSH_TTL_SECONDS = 24 * 60 * 60

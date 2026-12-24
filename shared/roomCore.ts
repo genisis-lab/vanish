@@ -6,8 +6,12 @@ import {
   clampRoomLifetime,
   clampTtl,
   DEFAULT_MESSAGE_TTL_MS,
+  isNeverExpireTtl,
+  MAX_MESSAGE_TTL_MS,
   MAX_PARTICIPANTS_PER_ROOM,
   MAX_REACTIONS_PER_MESSAGE,
+  messageExpiresAt,
+  shorterTtl,
 } from "./constants"
 import type { EncryptedMediaRef, MessageKind, PublicRoomState, StoredMessage } from "./types"
 
@@ -28,6 +32,10 @@ export interface RoomRecord {
   topicEnvelope: string | null
   /** Participant ids the owner has banned from the room. */
   banned: string[]
+  /** Opaque encrypted pinned-message envelope (owner-set), or null. */
+  pinEnvelope?: string | null
+  /** When true, only the owner may change the disappearing timer. */
+  timerLocked?: boolean
 }
 
 export interface ParticipantRecord {
@@ -77,7 +85,10 @@ export class RoomCore {
       (snapshot?.messages ?? []).map((m) => [
         m.id,
         m.burn && m.expiresAt === null
-          ? { ...m, expiresAt: m.createdAt + (this.room?.defaultTtlMs ?? DEFAULT_MESSAGE_TTL_MS) }
+          ? {
+              ...m,
+              expiresAt: m.createdAt + burnTtl(this.room?.defaultTtlMs ?? DEFAULT_MESSAGE_TTL_MS),
+            }
           : m,
       ]),
     )
@@ -177,6 +188,7 @@ export class RoomCore {
     ttlMs?: number
     burnAfterRead?: boolean
     destroyAt?: number | null
+    timerLocked?: boolean
   }): RoomRecord | null {
     if (!this.room || this.room.deletedAt !== null) return null
     if (input.inviteExpiresAt !== undefined) this.room.inviteExpiresAt = input.inviteExpiresAt
@@ -184,6 +196,14 @@ export class RoomCore {
       this.room.defaultTtlMs = clampTtl(input.ttlMs, this.room.defaultTtlMs)
     if (input.burnAfterRead !== undefined) this.room.burnAfterRead = input.burnAfterRead
     if (input.destroyAt !== undefined) this.room.destroyAt = input.destroyAt
+    if (input.timerLocked !== undefined) this.room.timerLocked = input.timerLocked
+    return this.room
+  }
+
+  /** Owner-only: set or clear the opaque encrypted pinned message. */
+  setPin(pinEnvelope: string | null): RoomRecord | null {
+    if (!this.room || this.room.deletedAt !== null) return null
+    this.room.pinEnvelope = pinEnvelope
     return this.room
   }
 
@@ -253,11 +273,16 @@ export class RoomCore {
   }
 
   participantCount(now: number, windowMs = 45 * 1000): number {
-    let count = 0
-    for (const { lastSeen } of this.participants.values()) {
-      if (now - lastSeen <= windowMs) count++
+    return this.activeParticipantIds(now, windowMs).size
+  }
+
+  /** Participants seen within the presence window (the ones counted as here). */
+  activeParticipantIds(now: number, windowMs = 45 * 1000): Set<string> {
+    const active = new Set<string>()
+    for (const [id, { lastSeen }] of this.participants) {
+      if (now - lastSeen <= windowMs) active.add(id)
     }
-    return count
+    return active
   }
 
   // ---------- messages ----------
@@ -265,7 +290,15 @@ export class RoomCore {
   addMessage(input: AddMessageInput, now: number): StoredMessage {
     if (!this.room || this.room.deletedAt !== null) throw new Error("room not available")
     const burn = input.burn ?? this.room.burnAfterRead
-    const ttl = clampTtl(input.ttlMs, this.room.defaultTtlMs)
+    // The chat-wide timer is a ceiling: a per-message TTL may only shorten it.
+    // Otherwise any member (or a stale tab from before the timer went
+    // chat-wide) could keep messages longer than the chat allows, even when
+    // the owner has locked the timer.
+    const roomTtl = this.room.defaultTtlMs
+    const ttl = shorterTtl(clampTtl(input.ttlMs, roomTtl), roomTtl)
+    // "Never" keeps a normal message until it is deleted, pruned, or the room
+    // is destroyed. Read-once messages still get a deadline.
+    const expiresAt = messageExpiresAt(now, ttl, burn)
     const message: StoredMessage = {
       id: input.id,
       roomId: this.room.roomId,
@@ -275,12 +308,45 @@ export class RoomCore {
       media: input.media,
       kind: input.kind,
       createdAt: now,
-      expiresAt: now + ttl,
+      expiresAt,
       burn,
     }
     this.messages.set(message.id, message)
     this.touchParticipant(input.participantId, now)
     return message
+  }
+
+  /** Drop a message from memory without freeing its media (failed-save rollback). */
+  forgetMessage(messageId: string): void {
+    this.messages.delete(messageId)
+  }
+
+  /**
+   * Stop the countdown on these messages, for "never, and keep what's here".
+   * The client names them (only messages it shows: hidden decoy traffic must
+   * keep expiring). Read-once messages keep their deadline so an unopened one
+   * can't linger, and deleted-message placeholders still expire. Returns the
+   * ids that changed.
+   */
+  keepMessages(ids: Iterable<string>, now = Date.now()): string[] {
+    const kept: string[] = []
+    for (const id of ids) {
+      const m = this.messages.get(id)
+      if (!m || !isKeepable(m)) continue
+      m.expiresAt = null
+      m.updatedAt = now
+      kept.push(id)
+    }
+    return kept
+  }
+
+  /** Whether keepMessages(ids) would change anything. */
+  canKeepAny(ids: Iterable<string>): boolean {
+    for (const id of ids) {
+      const m = this.messages.get(id)
+      if (m && isKeepable(m)) return true
+    }
+    return false
   }
 
   hasMessage(messageId: string): boolean {
@@ -310,6 +376,7 @@ export class RoomCore {
     if (m.deletedAt) return null
     m.envelope = input.envelope
     m.editedAt = now
+    m.updatedAt = now
     return m
   }
 
@@ -333,6 +400,7 @@ export class RoomCore {
       reactions: undefined,
       burn: false,
       deletedAt: now,
+      updatedAt: now,
     }
     this.messages.set(m.id, tomb)
     return { message: tomb, orphanObjectKeys }
@@ -365,15 +433,19 @@ export class RoomCore {
     return { burnedIds, orphanObjectKeys }
   }
 
-  setReaction(input: {
-    messageId: string
-    reactionId: string
-    participantId: string
-    envelope: string | null
-  }): StoredMessage | null {
+  setReaction(
+    input: {
+      messageId: string
+      reactionId: string
+      participantId: string
+      envelope: string | null
+    },
+    now = Date.now(),
+  ): StoredMessage | null {
     const m = this.messages.get(input.messageId)
     if (!m) return null
     if (m.deletedAt) return null
+    m.updatedAt = now
     m.reactions = m.reactions ?? {}
     if (input.envelope === null) {
       delete m.reactions[input.reactionId]
@@ -414,6 +486,44 @@ export class RoomCore {
   ): { removedIds: string[]; orphanObjectKeys: string[] } {
     const ownIds = messageIds.filter((id) => this.messages.get(id)?.participantId === participantId)
     return this.prune(ownIds)
+  }
+
+  /** Stored ciphertext across the room (see MAX_ROOM_STORED_CHARS). */
+  storedTotal(): number {
+    let total = 0
+    for (const m of this.messages.values()) total += storedChars(m)
+    return total
+  }
+
+  /**
+   * How much stored ciphertext would grow if this message's envelope became
+   * `envelopeChars` long, or (with reactionId) if that reaction's envelope did.
+   * Null when the message doesn't exist.
+   */
+  storedGrowth(messageId: string, envelopeChars: number, reactionId?: string): number | null {
+    const m = this.messages.get(messageId)
+    if (!m) return null
+    if (reactionId === undefined) return envelopeChars - m.envelope.length
+    return envelopeChars - (m.reactions?.[reactionId]?.envelope.length ?? 0)
+  }
+
+  /**
+   * Oldest message ids to drop so the room keeps at most `maxCount` messages
+   * and `maxChars` of stored ciphertext. Newest messages are always kept.
+   */
+  overflowIds(maxCount: number, maxChars: number): string[] {
+    const sorted = [...this.messages.values()].sort((a, b) => a.createdAt - b.createdAt)
+    let total = 0
+    for (const m of sorted) total += storedChars(m)
+    const drop: string[] = []
+    let remaining = sorted.length
+    for (const m of sorted) {
+      if (remaining <= maxCount && total <= maxChars) break
+      drop.push(m.id)
+      total -= storedChars(m)
+      remaining--
+    }
+    return drop
   }
 
   pruneAll(): { removedIds: string[]; orphanObjectKeys: string[] } {
@@ -486,8 +596,26 @@ export class RoomCore {
       topicEnvelope: this.room.topicEnvelope ?? null,
       hasOwner: !!this.room.ownerKeyHash,
       banned: [...this.room.banned],
+      pinEnvelope: this.room.pinEnvelope ?? null,
+      timerLocked: !!this.room.timerLocked,
     }
   }
+}
+
+function isKeepable(m: StoredMessage): boolean {
+  return !m.burn && !m.deletedAt && m.expiresAt !== null
+}
+
+/** Ciphertext a message keeps in storage: its envelope plus reaction envelopes. */
+export function storedChars(m: StoredMessage): number {
+  let n = m.envelope.length
+  for (const r of Object.values(m.reactions ?? {})) n += r.envelope.length
+  return n
+}
+
+/** Read-once messages always expire; "never" maps to the longest timed TTL. */
+function burnTtl(ttlMs: number): number {
+  return isNeverExpireTtl(ttlMs) ? MAX_MESSAGE_TTL_MS : ttlMs
 }
 
 // Constant-time-ish string comparison to avoid leaking verifier bytes via timing.

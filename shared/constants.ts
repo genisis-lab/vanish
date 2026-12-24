@@ -3,6 +3,12 @@ import type { InviteExpiryOption } from "./types"
 export const DEFAULT_MESSAGE_TTL_MS = 24 * 60 * 60 * 1000 // 24 hours
 export const MIN_MESSAGE_TTL_MS = 5 * 1000 // 5 seconds (burn-style)
 export const MAX_MESSAGE_TTL_MS = 7 * 24 * 60 * 60 * 1000 // 7 days
+/**
+ * Message TTL meaning "never auto-delete". Sent on the wire as 0, matching the
+ * room-lifetime convention where 0 means "off". Older clients never send 0
+ * (they omit ttlMs to use the room default), so the value is backward compatible.
+ */
+export const NEVER_EXPIRE_TTL_MS = 0
 const MIB = 1024 * 1024
 const GIB = 1024 * MIB
 
@@ -33,6 +39,16 @@ export const MAX_JSON_BODY_BYTES = 256 * 1024
 export const MAX_ENVELOPE_CHARS = 200_000
 /** Rolling per-room message cap; oldest messages are pruned beyond this. */
 export const MAX_MESSAGES_PER_ROOM = 2000
+/**
+ * Rolling per-room cap on stored ciphertext (message + reaction envelopes, in
+ * base64url chars). Oldest messages are pruned beyond it, like the count cap.
+ * Bounds what one Durable Object loads into memory on wake: without it 2000
+ * max-size messages would be ~400 MB. Typical chat text is ~1 KB per message,
+ * so ordinary rooms reach the 2000-message cap long before this.
+ */
+export const MAX_ROOM_STORED_CHARS = 24_000_000
+/** A reaction is one encrypted emoji + name, padded to a small bucket. */
+export const MAX_REACTION_ENVELOPE_CHARS = 4096
 /** Per-participant send rate limit. */
 export const MESSAGE_RATE_LIMIT = 30
 export const MESSAGE_RATE_WINDOW_MS = 10_000
@@ -79,6 +95,7 @@ export const TTL_PRESETS: { label: string; ms: number }[] = [
   { label: "8 hours", ms: 8 * 60 * 60 * 1000 },
   { label: "24 hours", ms: 24 * 60 * 60 * 1000 },
   { label: "7 days", ms: 7 * 24 * 60 * 60 * 1000 },
+  { label: "Never", ms: NEVER_EXPIRE_TTL_MS },
 ]
 
 // ---------- whole-room auto-destruct ----------
@@ -113,7 +130,60 @@ export function inviteExpiryToMs(option: InviteExpiryOption, now: number): numbe
   }
 }
 
+/**
+ * Normalise a requested message TTL. Returns NEVER_EXPIRE_TTL_MS (0) when the
+ * caller explicitly asked for "never", the fallback when the value is missing
+ * or invalid, and otherwise a value clamped to [MIN, MAX].
+ */
 export function clampTtl(ms: number | undefined, fallback = DEFAULT_MESSAGE_TTL_MS): number {
-  if (typeof ms !== "number" || !Number.isFinite(ms) || ms <= 0) return fallback
+  if (ms === NEVER_EXPIRE_TTL_MS) return NEVER_EXPIRE_TTL_MS
+  if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0) return fallback
   return Math.min(MAX_MESSAGE_TTL_MS, Math.max(MIN_MESSAGE_TTL_MS, Math.floor(ms)))
+}
+
+export function isNeverExpireTtl(ms: number | null | undefined): boolean {
+  return ms === NEVER_EXPIRE_TTL_MS
+}
+
+/**
+ * The shorter of two TTLs, where "never" (0) is the longest. A sender may ask
+ * for a shorter timer than the chat's (decoys, retries with the time left),
+ * but never a longer one: the chat-wide timer, and its owner lock, is a limit.
+ */
+export function shorterTtl(a: number, b: number): number {
+  if (isNeverExpireTtl(a)) return b
+  if (isNeverExpireTtl(b)) return a
+  return Math.min(a, b)
+}
+
+/**
+ * When a message sent at `now` with this TTL expires, or null for never.
+ * Read-once messages always get a deadline so an unopened one can't linger:
+ * under "never" they fall back to the longest timed TTL.
+ */
+export function messageExpiresAt(now: number, ttlMs: number, burn: boolean): number | null {
+  if (!isNeverExpireTtl(ttlMs)) return now + ttlMs
+  return burn ? now + MAX_MESSAGE_TTL_MS : null
+}
+
+/** Timer choices offered in the chat composer, shortest first. */
+export const CHAT_TIMER_OPTIONS_MS: number[] = [
+  10 * 1000,
+  30 * 1000,
+  60 * 1000,
+  5 * 60 * 1000,
+  60 * 60 * 1000,
+  8 * 60 * 60 * 1000,
+  24 * 60 * 60 * 1000,
+  7 * 24 * 60 * 60 * 1000,
+  NEVER_EXPIRE_TTL_MS,
+]
+
+/** Short human label for a TTL ("30s", "5m", "8h", "7d", "Never"). */
+export function formatTtlShort(ms: number): string {
+  if (isNeverExpireTtl(ms)) return "Never"
+  if (ms < 60_000) return `${Math.round(ms / 1000)}s`
+  if (ms < 3_600_000) return `${Math.round(ms / 60_000)}m`
+  if (ms < 86_400_000) return `${Math.round(ms / 3_600_000)}h`
+  return `${Math.round(ms / 86_400_000)}d`
 }

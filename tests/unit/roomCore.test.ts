@@ -3,8 +3,12 @@ import { RoomCore } from "@shared/roomCore"
 import { deriveKeys, hashAccessProof } from "@shared/crypto"
 import { createInvite } from "@shared/invite"
 import {
+  clampTtl,
+  DEFAULT_MESSAGE_TTL_MS,
   inviteExpiryToMs,
+  MAX_MESSAGE_TTL_MS,
   MAX_PARTICIPANTS_PER_ROOM,
+  NEVER_EXPIRE_TTL_MS,
   MAX_REACTIONS_PER_MESSAGE,
 } from "@shared/constants"
 
@@ -139,6 +143,89 @@ describe("RoomCore pruning + expiry + delete", () => {
     const swept = core.sweep(now + 61_000)
     expect(swept.removedIds).toContain("m1")
     expect(core.list(now + 61_000).length).toBe(0)
+  })
+
+  it("keeps messages forever when the room default is Never", async () => {
+    const { core, now } = await freshRoom({ ttlMs: NEVER_EXPIRE_TTL_MS })
+    expect(core.publicState(now)?.defaultTtlMs).toBe(NEVER_EXPIRE_TTL_MS)
+    const m = core.addMessage({ id: "m1", participantId: "p1", envelope: "e", kind: "text" }, now)
+    expect(m.expiresAt).toBeNull()
+    const later = now + 365 * 24 * 60 * 60 * 1000
+    expect(core.sweep(later).removedIds).toHaveLength(0)
+    expect(core.list(later).map((x) => x.id)).toEqual(["m1"])
+    expect(core.nextExpiry()).toBeNull()
+  })
+
+  it("treats the chat timer as a ceiling: a message can shorten it, not extend it", async () => {
+    const { core, now } = await freshRoom({ ttlMs: 60_000 })
+    const never = core.addMessage(
+      { id: "never", participantId: "p1", envelope: "e", kind: "text", ttlMs: NEVER_EXPIRE_TTL_MS },
+      now,
+    )
+    const longer = core.addMessage(
+      { id: "longer", participantId: "p1", envelope: "e", kind: "text", ttlMs: MAX_MESSAGE_TTL_MS },
+      now,
+    )
+    const shorter = core.addMessage(
+      { id: "shorter", participantId: "p1", envelope: "e", kind: "text", ttlMs: 45_000 },
+      now,
+    )
+    expect(never.expiresAt).toBe(now + 60_000)
+    expect(longer.expiresAt).toBe(now + 60_000)
+    expect(shorter.expiresAt).toBe(now + 45_000)
+  })
+
+  it("lets a message pick any timed TTL when the chat timer is Never", async () => {
+    const { core, now } = await freshRoom({ ttlMs: NEVER_EXPIRE_TTL_MS })
+    const decoy = core.addMessage(
+      { id: "decoy", participantId: "p1", envelope: "e", kind: "text", ttlMs: 45_000 },
+      now,
+    )
+    const plain = core.addMessage({ id: "plain", participantId: "p1", envelope: "e", kind: "text" }, now)
+    expect(decoy.expiresAt).toBe(now + 45_000)
+    expect(plain.expiresAt).toBeNull()
+  })
+
+  it("keeps the named messages, except read-once and deleted ones", async () => {
+    const { core, now } = await freshRoom({ ttlMs: 60_000 })
+    core.addMessage({ id: "a", participantId: "p1", envelope: "e", kind: "text" }, now)
+    core.addMessage({ id: "decoy", participantId: "p1", envelope: "e", kind: "text", ttlMs: 45_000 }, now)
+    core.addMessage({ id: "burn", participantId: "p1", envelope: "e", kind: "text", burn: true }, now)
+    core.addMessage({ id: "gone", participantId: "p1", envelope: "e", kind: "text" }, now)
+    core.deleteOwnMessage({ messageId: "gone", participantId: "p1" }, now)
+    const named = ["a", "burn", "gone", "missing"]
+    expect(core.canKeepAny(named)).toBe(true)
+    core.updateRoom({ ttlMs: NEVER_EXPIRE_TTL_MS })
+    expect(core.keepMessages(named)).toEqual(["a"])
+    expect(core.canKeepAny(named)).toBe(false)
+    const later = now + MAX_MESSAGE_TTL_MS + 1
+    expect(core.sweep(later).removedIds.sort()).toEqual(["burn", "decoy", "gone"])
+    expect(core.list(later).map((m) => m.id)).toEqual(["a"])
+  })
+
+  it("still expires unopened read-once messages when the timer is Never", async () => {
+    const { core, now } = await freshRoom({ ttlMs: NEVER_EXPIRE_TTL_MS, burn: true })
+    const m = core.addMessage({ id: "m1", participantId: "p1", envelope: "e", kind: "text" }, now)
+    expect(m.expiresAt).toBe(now + MAX_MESSAGE_TTL_MS)
+  })
+
+  it("normalises TTL input, treating 0 as Never", () => {
+    expect(clampTtl(NEVER_EXPIRE_TTL_MS)).toBe(NEVER_EXPIRE_TTL_MS)
+    expect(clampTtl(undefined)).toBe(DEFAULT_MESSAGE_TTL_MS)
+    expect(clampTtl(-5)).toBe(DEFAULT_MESSAGE_TTL_MS)
+    expect(clampTtl(Number.NaN)).toBe(DEFAULT_MESSAGE_TTL_MS)
+    expect(clampTtl(1)).toBe(5_000)
+    expect(clampTtl(10 * MAX_MESSAGE_TTL_MS)).toBe(MAX_MESSAGE_TTL_MS)
+  })
+
+  it("can switch an existing room to Never and back", async () => {
+    const { core, now } = await freshRoom({ ttlMs: 60_000 })
+    const send = (id: string) =>
+      core.addMessage({ id, participantId: "p", envelope: "e", kind: "text" }, now)
+    core.updateRoom({ ttlMs: NEVER_EXPIRE_TTL_MS })
+    expect(send("a").expiresAt).toBeNull()
+    core.updateRoom({ ttlMs: 60_000 })
+    expect(send("b").expiresAt).toBe(now + 60_000)
   })
 
   it("burn-after-read removes on read by another participant", async () => {
